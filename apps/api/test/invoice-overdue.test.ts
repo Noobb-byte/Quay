@@ -56,7 +56,7 @@ beforeEach(async () => {
   await ctx.webhooks.create({
     sellerId: ctx.seller.id,
     url: "https://seller.example.com/webhooks",
-    secret: "sec_12345678901234567890123456789012",
+    secret: "fixture",
   });
 });
 
@@ -313,7 +313,7 @@ describe("InvoiceService.sweepOverdue", () => {
     await ctx.webhooks.create({
       sellerId: other.id,
       url: "https://other.example.com/webhooks",
-      secret: "sec_other_12345678901234567890123",
+      secret: "fixture",
     });
     const mine = (await ctx.webhooks.listBySeller(ctx.seller.id))[0]!;
     await invoiceOn();
@@ -430,7 +430,7 @@ describe("InvoiceService.sweepOverdue", () => {
       await ctx.webhooks.create({
         sellerId: lonely.id,
         url: "https://late.example.com/webhooks",
-        secret: "sec_late_12345678901234567890123456",
+        secret: "fixture",
       });
       expect(await service.sweepOverdue(NOW + 1)).toBe(0);
       expect(await queued()).toHaveLength(0);
