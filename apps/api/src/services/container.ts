@@ -407,6 +407,11 @@ export async function createContainer(): Promise<Container> {
     linkService: service,
     // One atomic statement per number (issue 4.68): two concurrent issues cannot get the same one.
     numbers: new DrizzleInvoiceCounterRepository(db),
+    // The overdue sweep (issue 4.70) queues `invoice.overdue` like any link event.
+    webhooks: webhooksRepo,
+    webhookSender,
+    invoicesEnabled: env.invoicesEnabled,
+    log: (m) => console.log(`[invoices] ${m}`),
   });
 
   const loop = new WatcherLoop({
@@ -414,6 +419,8 @@ export async function createContainer(): Promise<Container> {
     links: linksRepo,
     state: stateRepo,
     service,
+    invoiceService,
+    invoicesEnabled: env.invoicesEnabled,
     pollMs: env.pollMs,
     logger,
     pageLimit: env.watchPageLimit,

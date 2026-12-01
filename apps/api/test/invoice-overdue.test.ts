@@ -1,404 +1,298 @@
-import { describe, it, expect, beforeEach, vi } from "vitest";
-import type {
-  LinkRepository,
-  PaymentLink,
-  Seller,
-  Webhook,
-  WebhookRepository,
-  WebhookDelivery,
-} from "@checkout/core";
-import { InvoiceService, type Invoice, type InvoiceRepository } from "../src/services/invoice-service";
-import { WebhookSender } from "../src/services/webhook-sender";
-import { DrizzleInvoiceRepository, DrizzleLinkRepository, DrizzleSellerRepository } from "../src/repos/index";
-import { createDb, bootstrap } from "../src/db/client";
-import { WatcherLoop } from "../src/worker/watcher-loop";
-import { LinkService } from "../src/services/link-service";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import type { LinkStatus, PaymentLink } from "@checkout/core";
+import { webhookQueue } from "../src/db/schema";
+import { DrizzleInvoiceRepository, type StoredInvoice } from "../src/repos/invoices";
+import { InvoiceService, OVERDUE_SWEEP_BATCH } from "../src/services/invoice-service";
 import { encryptSecret } from "../src/services/secret-crypto";
+import { WebhookSender } from "../src/services/webhook-sender";
+import { WatcherLoop } from "../src/worker/watcher-loop";
+import type { LinkService } from "../src/services/link-service";
+import { withTestDb } from "./setup";
 
-const SELLER_ID = "seller_1";
+// Issue 4.70 (#562): the overdue sweep. It runs against a real in-memory
+// database, so the claim, the join with the link and the queue are the real ones.
+
 const DEST = "GA5ZSEJYB37JRC5AVCIA5MOP4RHTM335X2KGX3IHOJAPP5RE34K4KZVN";
 const ISSUER = "GBBD47IF6LWK7P7MDEVSCWR7DPUWV3NY3DTQEVFL4NAT4AQH3ZLLFLA5";
+const CLIENT_NAME = "Alice Clientname";
+const CLIENT_EMAIL = "alice.client@example.test";
+const CLIENT_ADDRESS = "12 Marina Road, Lagos";
 
-function mockLink(over: Partial<PaymentLink> = {}): PaymentLink {
-  return {
-    id: "lnk_1",
-    reference: "ref_1",
-    sellerId: SELLER_ID,
-    destination: DEST,
-    muxedId: null,
-    title: "Test invoice payment",
-    amount: "100.00",
-    asset: { code: "USDC", issuer: ISSUER },
-    status: "active",
-    txHash: null,
-    payer: null,
-    paidAmount: null,
-    overpaidAmount: null,
-    offrampJobId: null,
-    offrampTargetCurrency: null,
-    offrampStatus: null,
-    offrampIndicativeRate: null,
-    offrampRate: null,
-    offrampRateDelta: null,
-    offrampFeeAmount: null,
-    offrampFeeCurrency: null,
-    offrampFeeSource: null,
-    offrampNetTargetAmount: null,
-    expiresAt: null,
-    isDemo: false,
-    createdAt: 1_700_000_000_000,
-    updatedAt: 1_700_000_000_000,
+const DUE = 1_000;
+const NOW = 2_000;
+
+type Ctx = Awaited<ReturnType<typeof withTestDb>>;
+
+let ctx: Ctx;
+let invoices: DrizzleInvoiceRepository;
+let sender: WebhookSender;
+let service: InvoiceService;
+let logs: string[];
+let seq = 0;
+
+function makeService(over: Partial<ConstructorParameters<typeof InvoiceService>[0]> = {}): InvoiceService {
+  return new InvoiceService({
+    invoices,
+    links: ctx.links,
+    sellers: ctx.sellers,
+    // The sweep never issues or voids, so the link service is not reached.
+    linkService: {} as never,
+    numbers: { next: async () => 1 },
+    webhooks: ctx.webhooks,
+    webhookSender: sender,
+    invoicesEnabled: true,
+    log: (m) => logs.push(m),
     ...over,
+  });
+}
+
+beforeEach(async () => {
+  seq = 0;
+  logs = [];
+  ctx = await withTestDb();
+  invoices = new DrizzleInvoiceRepository(ctx.db);
+  sender = new WebhookSender(ctx.webhooks);
+  service = makeService();
+  await ctx.webhooks.create({
+    sellerId: ctx.seller.id,
+    url: "https://seller.example.com/webhooks",
+    secret: "sec_12345678901234567890123456789012",
+  });
+});
+
+afterEach(() => {
+  ctx.client.close();
+  vi.restoreAllMocks();
+});
+
+/** A link in `linkStatus`, plus an invoice on it (issued, unless `state` says otherwise). */
+async function invoiceOn(
+  opts: {
+    state?: StoredInvoice["state"];
+    linkStatus?: LinkStatus;
+    paidAmount?: string | null;
+    dueAt?: number;
+    sellerId?: string;
+    withLink?: boolean;
+  } = {},
+): Promise<{ invoice: StoredInvoice; link: PaymentLink | null }> {
+  seq += 1;
+  const sellerId = opts.sellerId ?? ctx.seller.id;
+  let link: PaymentLink | null = null;
+  if (opts.withLink !== false) {
+    link = await ctx.links.create({
+      id: `lnk_${seq}`,
+      reference: `ref_${seq}`,
+      sellerId,
+      destination: DEST,
+      muxedId: null,
+      title: `Invoice INV-000${seq}`,
+      amount: "150.00",
+      asset: { code: "USDC", issuer: ISSUER },
+      expiresAt: null,
+    });
+    if ((opts.linkStatus && opts.linkStatus !== "active") || opts.paidAmount) {
+      link = { ...link, status: opts.linkStatus ?? link.status, paidAmount: opts.paidAmount ?? link.paidAmount };
+      await ctx.links.save(link);
+    }
+  }
+  const state = opts.state ?? "open";
+  const invoice: StoredInvoice = {
+    id: `inv_${seq}`,
+    sellerId,
+    number: state === "draft" ? null : `INV-000${seq}`,
+    linkId: link?.id ?? null,
+    clientName: CLIENT_NAME,
+    clientEmailEncrypted: encryptSecret(CLIENT_EMAIL),
+    clientAddressEncrypted: encryptSecret(CLIENT_ADDRESS),
+    notes: "Net 14",
+    assetCode: "USDC",
+    lineItems: [{ description: "Design work", quantity: 1, unitPrice: "150.00" }],
+    total: "150.00",
+    issuedAt: state === "draft" ? null : 500,
+    dueAt: opts.dueAt ?? DUE,
+    state,
+    overdueNotifiedAt: null,
+    createdAt: 100 + seq,
+    updatedAt: 100 + seq,
   };
+  await invoices.create(invoice);
+  return { invoice, link };
 }
 
-class FakeLinkRepo implements LinkRepository {
-  byId = new Map<string, PaymentLink>();
-  async create(input: Parameters<LinkRepository["create"]>[0]): Promise<PaymentLink> {
-    const created = mockLink({ id: input.id, reference: input.reference, sellerId: input.sellerId, title: input.title });
-    this.byId.set(created.id, created);
-    return created;
-  }
-  async findById(id: string): Promise<PaymentLink | null> {
-    return this.byId.get(id) ?? null;
-  }
-  async findByReference(reference: string): Promise<PaymentLink | null> {
-    for (const l of this.byId.values()) if (l.reference === reference) return l;
-    return null;
-  }
-  async listBySeller(sellerId: string): Promise<PaymentLink[]> {
-    return [...this.byId.values()].filter((l) => l.sellerId === sellerId);
-  }
-  async listByStatus(status: PaymentLink["status"]): Promise<PaymentLink[]> {
-    return [...this.byId.values()].filter((l) => l.status === status);
-  }
-  async activeDestinations(): Promise<string[]> {
-    return [];
-  }
-  async openLinksForDestination(): Promise<PaymentLink[]> {
-    return [];
-  }
-  async save(l: PaymentLink): Promise<void> {
-    this.byId.set(l.id, { ...l, updatedAt: Date.now() });
-  }
-  async recordPayment(): Promise<void> {}
-  async sumPaymentsForLink(): Promise<string> {
-    return "0";
-  }
-  async paymentLedger(): Promise<number | null> {
-    return null;
-  }
-  async claimForCashOut(): Promise<boolean> {
-    return true;
-  }
-  async listPaymentsForLink(): Promise<any[]> {
-    return [];
-  }
-  async releaseCashOutClaim(): Promise<void> {}
+async function queued() {
+  return ctx.db.select().from(webhookQueue);
 }
 
-class FakeWebhookRepo implements WebhookRepository {
-  stored: Webhook[] = [];
-  queued: { id: string; webhookId: string; linkId: string; event: string; payload: string }[] = [];
-
-  async create(input: { sellerId: string; url: string; secret: string }): Promise<Webhook> {
-    const w: Webhook = {
-      id: `whk_${this.stored.length + 1}`,
-      sellerId: input.sellerId,
-      url: input.url,
-      secretEncrypted: encryptSecret(input.secret),
-      secretLast4: input.secret.slice(-4),
-      previousSecretEncrypted: null,
-      previousSecretLast4: null,
-      previousSecretExpiresAt: null,
-      deletedAt: null,
-      createdAt: Date.now(),
-    };
-    this.stored.push(w);
-    return w;
-  }
-  async listBySeller(sellerId: string): Promise<Webhook[]> {
-    return this.stored.filter((w) => w.sellerId === sellerId && w.deletedAt === null);
-  }
-  async enqueue(e: { id: string; webhookId: string; linkId: string; event: string; payload: string; nextAttemptAt: number; createdAt: number }) {
-    this.queued.push(e);
-    return { ...e, attempts: 0, status: "pending" as const, lastStatusCode: null, lastError: null, updatedAt: e.createdAt };
-  }
-  async getById(): Promise<null> { return null; }
-  async rotateSecret(): Promise<null> { return null; }
-  async softDelete(): Promise<boolean> { return false; }
-  async listDeliveries(): Promise<{ deliveries: never[]; nextCursor: null }> { return { deliveries: [], nextCursor: null }; }
-  async reclaimStale(): Promise<number> { return 0; }
-  async countPending(): Promise<number> { return 0; }
-  async findWebhookById(): Promise<null> { return null; }
-  async claimDue(): Promise<never[]> { return []; }
-  async recordDelivery(): Promise<void> {}
-  async updateQueueStatus(): Promise<void> {}
-  async updateQueueEntry(): Promise<void> {}
-  async findQueueEntry(): Promise<null> { return null; }
-  async listDeliveriesByLinkId(): Promise<WebhookDelivery[]> { return []; }
-  async findQueueEntryById(): Promise<null> { return null; }
-  async listDeadLetters(): Promise<{ entries: never[]; nextCursor: null }> { return { entries: [], nextCursor: null }; }
-  async retryQueueEntry(): Promise<null> { return null; }
-}
-
-class FakeInvoiceRepo implements InvoiceRepository {
-  invoices = new Map<string, Invoice>();
-
-  async create(input: Parameters<InvoiceRepository["create"]>[0]): Promise<Invoice> {
-    const inv: Invoice = {
-      id: input.id,
-      sellerId: input.sellerId,
-      linkId: input.linkId,
-      number: input.number,
-      clientName: input.clientName ?? null,
-      clientEmail: input.clientEmail ?? null,
-      total: input.total,
-      assetCode: input.assetCode,
-      assetIssuer: input.assetIssuer ?? null,
-      status: input.status ?? "open",
-      dueAt: input.dueAt,
-      overdueNotifiedAt: input.overdueNotifiedAt ?? null,
-      createdAt: Date.now(),
-      updatedAt: Date.now(),
-    };
-    this.invoices.set(inv.id, inv);
-    return inv;
-  }
-
-  async findById(id: string): Promise<Invoice | null> {
-    return this.invoices.get(id) ?? null;
-  }
-
-  async listCandidatesForOverdue(now: number): Promise<Invoice[]> {
-    return [...this.invoices.values()].filter(
-      (inv) => inv.status === "open" && inv.dueAt < now && inv.overdueNotifiedAt === null,
-    );
-  }
-
-  async claimForOverdue(id: string, now: number): Promise<boolean> {
-    const inv = this.invoices.get(id);
-    if (!inv || inv.overdueNotifiedAt !== null) {
-      return false;
-    }
-    inv.overdueNotifiedAt = now;
-    inv.updatedAt = now;
-    return true;
-  }
-
-  async releaseOverdueClaim(id: string): Promise<void> {
-    const inv = this.invoices.get(id);
-    if (inv) {
-      inv.overdueNotifiedAt = null;
-      inv.updatedAt = Date.now();
-    }
-  }
+async function notifiedAt(id: string): Promise<number | null> {
+  return (await invoices.findById(id))?.overdueNotifiedAt ?? null;
 }
 
 describe("InvoiceService.sweepOverdue", () => {
-  let invoiceRepo: FakeInvoiceRepo;
-  let linkRepo: FakeLinkRepo;
-  let webhookRepo: FakeWebhookRepo;
-  let webhookSender: WebhookSender;
-  let service: InvoiceService;
+  it("an open, unpaid, past-due invoice fires exactly one invoice.overdue and records it", async () => {
+    const { invoice, link } = await invoiceOn();
 
-  beforeEach(async () => {
-    invoiceRepo = new FakeInvoiceRepo();
-    linkRepo = new FakeLinkRepo();
-    webhookRepo = new FakeWebhookRepo();
-    webhookSender = new WebhookSender(webhookRepo);
-    service = new InvoiceService({
-      invoices: invoiceRepo,
-      links: linkRepo,
-      webhooks: webhookRepo,
-      webhookSender,
-      invoicesEnabled: true,
-    });
+    expect(await service.sweepOverdue(NOW)).toBe(1);
 
-    await webhookRepo.create({
-      sellerId: SELLER_ID,
-      url: "https://seller.example.com/webhooks",
-      secret: "sec_12345678901234567890123456789012",
-    });
-  });
+    expect(await notifiedAt(invoice.id)).toBe(NOW);
+    const rows = await queued();
+    expect(rows).toHaveLength(1);
+    expect(rows[0]!.event).toBe("invoice.overdue");
+    // Queued with the invoice's link, so it shows in that link's delivery history.
+    expect(rows[0]!.linkId).toBe(link!.id);
 
-  it("an open, unpaid, past-due invoice fires exactly one invoice.overdue, with overdue_notified_at set", async () => {
-    const link = mockLink({ id: "lnk_100", amount: "50.00", status: "active" });
-    linkRepo.byId.set(link.id, link);
-
-    const invoice = await invoiceRepo.create({
-      id: "inv_1",
-      sellerId: SELLER_ID,
-      linkId: link.id,
-      number: "INV-001",
-      total: "50.00",
-      assetCode: "USDC",
-      assetIssuer: ISSUER,
-      status: "open",
-      dueAt: 1000,
-    });
-
-    const now = 2000;
-    const moved = await service.sweepOverdue(now);
-    expect(moved).toBe(1);
-
-    const reloaded = await invoiceRepo.findById(invoice.id);
-    expect(reloaded?.overdueNotifiedAt).toBe(now);
-
-    expect(webhookRepo.queued).toHaveLength(1);
-    const queued = webhookRepo.queued[0]!;
-    expect(queued.event).toBe("invoice.overdue");
-    expect(queued.linkId).toBe(link.id);
-
-    const payload = JSON.parse(queued.payload);
-    expect(payload.event).toBe("invoice.overdue");
-    expect(payload.data).toEqual({
-      invoiceId: "inv_1",
-      number: "INV-001",
-      linkId: "lnk_100",
-      total: "50.00",
-      paidAmount: null,
+    const body = JSON.parse(rows[0]!.payload);
+    expect(body.event).toBe("invoice.overdue");
+    expect(body.id).toBe(link!.id);
+    expect(body.data).toEqual({
+      invoiceId: invoice.id,
+      number: invoice.number,
+      linkId: link!.id,
+      total: "150.00",
+      paidAmount: "0",
       asset: { code: "USDC", issuer: ISSUER },
-      dueAt: 1000,
+      dueAt: DUE,
     });
   });
 
-  it("running the sweep twice sequentially fires once", async () => {
-    const link = mockLink({ id: "lnk_101", status: "active" });
-    linkRepo.byId.set(link.id, link);
-
-    await invoiceRepo.create({
-      id: "inv_seq",
-      sellerId: SELLER_ID,
-      linkId: link.id,
-      number: "INV-SEQ",
-      total: "100.00",
-      assetCode: "USDC",
-      status: "open",
-      dueAt: 1000,
-    });
-
-    const first = await service.sweepOverdue(2000);
-    expect(first).toBe(1);
-    expect(webhookRepo.queued).toHaveLength(1);
-
-    const second = await service.sweepOverdue(3000);
-    expect(second).toBe(0);
-    expect(webhookRepo.queued).toHaveLength(1);
+  it("running the sweep again, now or later, never fires a second time", async () => {
+    await invoiceOn();
+    expect(await service.sweepOverdue(NOW)).toBe(1);
+    expect(await service.sweepOverdue(NOW)).toBe(0);
+    expect(await service.sweepOverdue(NOW + 86_400_000)).toBe(0);
+    expect(await queued()).toHaveLength(1);
   });
 
-  it("not yet due: due_at >= now, including the exact boundary at due_at", async () => {
-    const link = mockLink({ id: "lnk_boundary", status: "active" });
-    linkRepo.byId.set(link.id, link);
+  it("two sweepers running at the same moment fire exactly once", async () => {
+    const { invoice } = await invoiceOn();
+    const other = makeService();
 
-    const dueAt = 5000;
-    await invoiceRepo.create({
-      id: "inv_bound",
-      sellerId: SELLER_ID,
-      linkId: link.id,
-      number: "INV-BOUND",
-      total: "75.00",
-      assetCode: "USDC",
-      status: "open",
-      dueAt,
-    });
+    const results = await Promise.all([service.sweepOverdue(NOW), other.sweepOverdue(NOW)]);
 
-    // Before due: now < dueAt
-    expect(await service.sweepOverdue(4999)).toBe(0);
-    expect(webhookRepo.queued).toHaveLength(0);
-
-    // Exact boundary: now == dueAt
-    expect(await service.sweepOverdue(5000)).toBe(0);
-    expect(webhookRepo.queued).toHaveLength(0);
-
-    // Past due: now > dueAt
-    expect(await service.sweepOverdue(5001)).toBe(1);
-    expect(webhookRepo.queued).toHaveLength(1);
+    expect(results[0] + results[1]).toBe(1);
+    expect(await queued()).toHaveLength(1);
+    expect(await notifiedAt(invoice.id)).toBe(NOW);
   });
 
-  it("paid, void, and draft invoices never fire", async () => {
-    const link = mockLink({ id: "lnk_other", status: "active" });
-    linkRepo.byId.set(link.id, link);
+  it("many sweepers over many invoices fire once per invoice", async () => {
+    for (let i = 0; i < 8; i += 1) await invoiceOn();
+    const sweepers = Array.from({ length: 5 }, () => makeService());
 
-    await invoiceRepo.create({
-      id: "inv_draft",
-      sellerId: SELLER_ID,
-      linkId: link.id,
-      number: "INV-DRAFT",
-      total: "10.00",
-      assetCode: "USDC",
-      status: "draft",
-      dueAt: 1000,
-    });
+    const results = await Promise.all(sweepers.map((s) => s.sweepOverdue(NOW)));
 
-    await invoiceRepo.create({
-      id: "inv_void",
-      sellerId: SELLER_ID,
-      linkId: link.id,
-      number: "INV-VOID",
-      total: "20.00",
-      assetCode: "USDC",
-      status: "void",
-      dueAt: 1000,
-    });
-
-    await invoiceRepo.create({
-      id: "inv_paid",
-      sellerId: SELLER_ID,
-      linkId: link.id,
-      number: "INV-PAID",
-      total: "30.00",
-      assetCode: "USDC",
-      status: "paid",
-      dueAt: 1000,
-    });
-
-    // Open invoice whose link was marked paid
-    const paidLink = mockLink({ id: "lnk_paid_link", status: "paid", paidAmount: "40.00" });
-    linkRepo.byId.set(paidLink.id, paidLink);
-    await invoiceRepo.create({
-      id: "inv_link_paid",
-      sellerId: SELLER_ID,
-      linkId: paidLink.id,
-      number: "INV-LP",
-      total: "40.00",
-      assetCode: "USDC",
-      status: "open",
-      dueAt: 1000,
-    });
-
-    const moved = await service.sweepOverdue(2000);
-    expect(moved).toBe(0);
-    expect(webhookRepo.queued).toHaveLength(0);
+    expect(results.reduce((a, b) => a + b, 0)).toBe(8);
+    const rows = await queued();
+    expect(rows).toHaveLength(8);
+    expect(new Set(rows.map((r) => r.linkId)).size).toBe(8);
   });
 
-  it("the payload key set is exactly invoiceId, number, linkId, total, paidAmount, asset, dueAt, with no client fields", async () => {
-    const link = mockLink({ id: "lnk_pii", status: "active", paidAmount: "12.50" });
-    linkRepo.byId.set(link.id, link);
+  it("the claim is a single conditional write: the second claim of an invoice loses", async () => {
+    const { invoice } = await invoiceOn();
+    expect(await invoices.claimOverdueNotification(invoice.id, NOW)).toBe(true);
+    expect(await invoices.claimOverdueNotification(invoice.id, NOW + 1)).toBe(false);
+    expect(await notifiedAt(invoice.id)).toBe(NOW);
+  });
 
-    await invoiceRepo.create({
-      id: "inv_pii",
-      sellerId: SELLER_ID,
-      linkId: link.id,
-      number: "INV-PII",
-      clientName: "Alice Client",
-      clientEmail: "alice@example.com",
-      total: "100.00",
-      assetCode: "USDC",
-      assetIssuer: ISSUER,
-      status: "open",
-      dueAt: 1000,
+  it("is not overdue until now is strictly past dueAt", async () => {
+    await invoiceOn({ dueAt: 5_000 });
+
+    expect(await service.sweepOverdue(4_999)).toBe(0);
+    expect(await service.sweepOverdue(5_000)).toBe(0);
+    expect(await queued()).toHaveLength(0);
+
+    expect(await service.sweepOverdue(5_001)).toBe(1);
+    expect(await queued()).toHaveLength(1);
+  });
+
+  it("never fires for a draft or a void invoice", async () => {
+    const draft = await invoiceOn({ state: "draft", withLink: false });
+    const voided = await invoiceOn({ state: "void", linkStatus: "cancelled" });
+    // A void invoice whose link was somehow left active still does not fire.
+    const voidedActiveLink = await invoiceOn({ state: "void" });
+
+    expect(await service.sweepOverdue(NOW)).toBe(0);
+
+    expect(await queued()).toHaveLength(0);
+    for (const { invoice } of [draft, voided, voidedActiveLink]) expect(await notifiedAt(invoice.id)).toBeNull();
+  });
+
+  it.each(["paid", "offramp_pending", "offramp_settled", "offramp_failed"] as const)(
+    "never fires when the link is %s, so the invoice is paid",
+    async (linkStatus) => {
+      const { invoice } = await invoiceOn({ linkStatus, paidAmount: "150.00" });
+      expect(await service.sweepOverdue(NOW)).toBe(0);
+      expect(await queued()).toHaveLength(0);
+      expect(await notifiedAt(invoice.id)).toBeNull();
+    },
+  );
+
+  it("never fires when the link was cancelled, so the invoice reads as void", async () => {
+    const { invoice } = await invoiceOn({ linkStatus: "cancelled" });
+    expect(await service.sweepOverdue(NOW)).toBe(0);
+    expect(await notifiedAt(invoice.id)).toBeNull();
+  });
+
+  it("fires for an underpaid link and says how much was paid", async () => {
+    await invoiceOn({ linkStatus: "underpaid", paidAmount: "40.00" });
+
+    expect(await service.sweepOverdue(NOW)).toBe(1);
+
+    const body = JSON.parse((await queued())[0]!.payload);
+    expect(body.data.paidAmount).toBe("40.00");
+  });
+
+  it("a payment matched before the sweep, in the same tick, prevents the event", async () => {
+    const { invoice, link } = await invoiceOn();
+    // The watcher matched the payment first and the link is now paid.
+    await ctx.links.save({ ...link!, status: "paid", paidAmount: "150.00" });
+
+    expect(await service.sweepOverdue(NOW)).toBe(0);
+    expect(await queued()).toHaveLength(0);
+    expect(await notifiedAt(invoice.id)).toBeNull();
+  });
+
+  it("does not claim an invoice that was voided after the sweep read it", async () => {
+    const { invoice } = await invoiceOn();
+    const read = invoices.listOverdueCandidates.bind(invoices);
+    vi.spyOn(invoices, "listOverdueCandidates").mockImplementation(async (...args) => {
+      const rows = await read(...args);
+      await invoices.update(invoice.id, { state: "void" });
+      return rows;
     });
 
-    await service.sweepOverdue(2000);
-    expect(webhookRepo.queued).toHaveLength(1);
+    expect(await service.sweepOverdue(NOW)).toBe(0);
+    expect(await queued()).toHaveLength(0);
+    expect(await notifiedAt(invoice.id)).toBeNull();
+  });
 
-    const queued = webhookRepo.queued[0]!;
-    expect(queued.linkId).toBe(link.id);
+  it("does not claim an invoice that was paid after the sweep read it", async () => {
+    const { invoice, link } = await invoiceOn();
+    const read = invoices.listOverdueCandidates.bind(invoices);
+    vi.spyOn(invoices, "listOverdueCandidates").mockImplementation(async (...args) => {
+      const rows = await read(...args);
+      await ctx.links.save({ ...link!, status: "paid", paidAmount: "150.00" });
+      return rows;
+    });
 
-    const payload = JSON.parse(queued.payload);
-    const dataKeys = Object.keys(payload.data).sort();
-    expect(dataKeys).toEqual([
+    expect(await service.sweepOverdue(NOW)).toBe(0);
+    expect(await notifiedAt(invoice.id)).toBeNull();
+  });
+
+  it("leaves out an invoice that has no link yet", async () => {
+    // Issuing moves a draft to open before it has a number and a link.
+    const { invoice } = await invoiceOn({ withLink: false });
+    expect(await service.sweepOverdue(NOW)).toBe(0);
+    expect(await notifiedAt(invoice.id)).toBeNull();
+  });
+
+  it("the payload has exactly the whitelisted keys and no client data", async () => {
+    await invoiceOn({ paidAmount: "12.50" });
+
+    await service.sweepOverdue(NOW);
+
+    const rows = await queued();
+    const body = JSON.parse(rows[0]!.payload);
+    expect(Object.keys(body.data).sort()).toEqual([
       "asset",
       "dueAt",
       "invoiceId",
@@ -407,258 +301,215 @@ describe("InvoiceService.sweepOverdue", () => {
       "paidAmount",
       "total",
     ]);
-    expect(payload.data.paidAmount).toBe("12.50");
-    expect(payload.data).not.toHaveProperty("clientName");
-    expect(payload.data).not.toHaveProperty("clientEmail");
+    expect(body.data.paidAmount).toBe("12.50");
+    // By value as well as by key: nothing about the client is anywhere in the body.
+    for (const secret of [CLIENT_NAME, CLIENT_EMAIL, CLIENT_ADDRESS, "Net 14", "Design work"]) {
+      expect(rows[0]!.payload).not.toContain(secret);
+    }
   });
 
-  it("one failing invoice does not stop the others", async () => {
-    const linkA = mockLink({ id: "lnk_a", status: "active" });
-    const linkB = mockLink({ id: "lnk_b", status: "active" });
-    linkRepo.byId.set(linkA.id, linkA);
-    linkRepo.byId.set(linkB.id, linkB);
-
-    await invoiceRepo.create({
-      id: "inv_fail_a",
-      sellerId: SELLER_ID,
-      linkId: linkA.id,
-      number: "INV-A",
-      total: "10.00",
-      assetCode: "USDC",
-      status: "open",
-      dueAt: 1000,
+  it("only the invoice's own seller hears about it", async () => {
+    const other = await ctx.sellers.createIfAbsent("GOTHERSELLERWALLETFORINVOICETESTS");
+    await ctx.webhooks.create({
+      sellerId: other.id,
+      url: "https://other.example.com/webhooks",
+      secret: "sec_other_12345678901234567890123",
     });
+    const mine = (await ctx.webhooks.listBySeller(ctx.seller.id))[0]!;
+    await invoiceOn();
 
-    await invoiceRepo.create({
-      id: "inv_ok_b",
-      sellerId: SELLER_ID,
-      linkId: linkB.id,
-      number: "INV-B",
-      total: "20.00",
-      assetCode: "USDC",
-      status: "open",
-      dueAt: 1000,
-    });
+    await service.sweepOverdue(NOW);
 
-    // Mock enqueue to fail specifically for inv_fail_a
-    const origEnqueue = webhookSender.enqueue.bind(webhookSender);
-    vi.spyOn(webhookSender, "enqueue").mockImplementation(async (hooks, linkId, event) => {
-      if (linkId === "lnk_a") {
-        throw new Error("Network timeout while writing to queue");
-      }
-      return origEnqueue(hooks, linkId, event);
-    });
-
-    const moved = await service.sweepOverdue(2000);
-    // inv_ok_b succeeds
-    expect(moved).toBe(1);
-
-    // inv_fail_a claim was released on failure so it can be retried later
-    const invA = await invoiceRepo.findById("inv_fail_a");
-    expect(invA?.overdueNotifiedAt).toBeNull();
-
-    // inv_ok_b was notified
-    const invB = await invoiceRepo.findById("inv_ok_b");
-    expect(invB?.overdueNotifiedAt).toBe(2000);
-    expect(webhookRepo.queued).toHaveLength(1);
-    expect(webhookRepo.queued[0]?.linkId).toBe("lnk_b");
+    const rows = await queued();
+    expect(rows).toHaveLength(1);
+    expect(rows[0]!.webhookId).toBe(mine.id);
   });
 
-  it("the sweep does nothing when INVOICES_ENABLED=false", async () => {
-    const disabledService = new InvoiceService({
-      invoices: invoiceRepo,
-      links: linkRepo,
-      webhooks: webhookRepo,
-      webhookSender,
-      invoicesEnabled: false,
-    });
+  it("does nothing, and reads nothing, when INVOICES_ENABLED is off", async () => {
+    const { invoice } = await invoiceOn();
+    const off = makeService({ invoicesEnabled: false });
+    const read = vi.spyOn(invoices, "listOverdueCandidates");
 
-    const link = mockLink({ id: "lnk_dis", status: "active" });
-    linkRepo.byId.set(link.id, link);
-    await invoiceRepo.create({
-      id: "inv_dis",
-      sellerId: SELLER_ID,
-      linkId: link.id,
-      number: "INV-DIS",
-      total: "50.00",
-      assetCode: "USDC",
-      status: "open",
-      dueAt: 1000,
-    });
+    expect(await off.sweepOverdue(NOW)).toBe(0);
 
-    const spyList = vi.spyOn(invoiceRepo, "listCandidatesForOverdue");
-    const moved = await disabledService.sweepOverdue(2000);
-    expect(moved).toBe(0);
-    expect(spyList).not.toHaveBeenCalled();
-    expect(webhookRepo.queued).toHaveLength(0);
+    expect(read).not.toHaveBeenCalled();
+    expect(await queued()).toHaveLength(0);
+    expect(await notifiedAt(invoice.id)).toBeNull();
   });
-});
 
-describe("DrizzleInvoiceRepository concurrency and atomic claim with real SQLite", () => {
-  it("running the sweep twice CONCURRENTLY (Promise.all) fires exactly once", async () => {
-    const { db, client } = createDb(":memory:");
-    await bootstrap(client);
+  it("does nothing without a webhook queue to write to", async () => {
+    const { invoice } = await invoiceOn();
+    const bare = makeService({ webhooks: undefined, webhookSender: undefined });
+    expect(await bare.sweepOverdue(NOW)).toBe(0);
+    expect(await notifiedAt(invoice.id)).toBeNull();
+  });
 
-    const sellers = new DrizzleSellerRepository(db);
-    const seller = await sellers.createIfAbsent("GABCDEFGHIJKLMNOPQRSTUVWXYZ234567ABCDEFGHIJKLMNOPQRSTUV");
-    const links = new DrizzleLinkRepository(db);
-    const link = await links.create({
-      id: "lnk_real_1",
-      reference: "ref_real_1",
-      sellerId: seller.id,
-      destination: DEST,
-      muxedId: null,
-      title: "Real item",
-      amount: "100.00",
-      asset: { code: "USDC", issuer: ISSUER },
-      expiresAt: null,
+  describe("batch limit", () => {
+    it("claims at most the batch size per sweep, oldest due first, and drains over the next ones", async () => {
+      // Created in an order that is not the due order.
+      for (const dueAt of [900, 100, 500, 300, 700]) await invoiceOn({ dueAt });
+      const small = makeService({ overdueBatchSize: 2 });
+
+      expect(await small.sweepOverdue(NOW)).toBe(2);
+      expect((await queued()).map((r) => JSON.parse(r.payload).data.dueAt).sort((a, b) => a - b)).toEqual([100, 300]);
+
+      expect(await small.sweepOverdue(NOW)).toBe(2);
+      expect(await small.sweepOverdue(NOW)).toBe(1);
+      expect(await small.sweepOverdue(NOW)).toBe(0);
+      expect(await queued()).toHaveLength(5);
     });
 
-    const drizzleInvoiceRepo = new DrizzleInvoiceRepository(db);
-    await drizzleInvoiceRepo.create({
-      id: "inv_real_concurrent",
-      sellerId: seller.id,
-      linkId: link.id,
-      number: "INV-CONCURRENT",
-      total: "100.00",
-      assetCode: "USDC",
-      assetIssuer: ISSUER,
-      status: "open",
-      dueAt: 1000,
+    it("defaults to a bounded batch", () => {
+      expect(OVERDUE_SWEEP_BATCH).toBeGreaterThan(0);
+      expect(OVERDUE_SWEEP_BATCH).toBeLessThanOrEqual(1000);
     });
 
-    const fakeWebhookRepo = new FakeWebhookRepo();
-    await fakeWebhookRepo.create({
-      sellerId: seller.id,
-      url: "https://seller.example.com/hooks",
-      secret: "sec_12345678901234567890123456789012",
+    it("invoices that can never fire do not fill the batch and starve the ones behind them", async () => {
+      // Three paid and one cancelled-link invoices, all due long before the overdue one.
+      for (let i = 0; i < 3; i += 1) await invoiceOn({ dueAt: 10 + i, linkStatus: "paid", paidAmount: "150.00" });
+      await invoiceOn({ dueAt: 20, linkStatus: "cancelled" });
+      const { invoice } = await invoiceOn({ dueAt: 900 });
+      const small = makeService({ overdueBatchSize: 2 });
+
+      expect(await small.sweepOverdue(NOW)).toBe(1);
+      expect(await notifiedAt(invoice.id)).toBe(NOW);
     });
-    const sender = new WebhookSender(fakeWebhookRepo);
+  });
 
-    const svc1 = new InvoiceService({
-      invoices: drizzleInvoiceRepo,
-      links,
-      webhooks: fakeWebhookRepo,
-      webhookSender: sender,
-      invoicesEnabled: true,
+  describe("failures", () => {
+    it("gives the claim back when the queue write fails, and the next sweep retries", async () => {
+      const { invoice } = await invoiceOn();
+      const enqueue = vi.spyOn(sender, "enqueue").mockRejectedValueOnce(new Error("queue unavailable"));
+
+      expect(await service.sweepOverdue(NOW)).toBe(0);
+      expect(await notifiedAt(invoice.id)).toBeNull();
+      expect(await queued()).toHaveLength(0);
+
+      expect(await service.sweepOverdue(NOW + 1)).toBe(1);
+      expect(enqueue).toHaveBeenCalledTimes(2);
+      expect(await queued()).toHaveLength(1);
+      expect(await notifiedAt(invoice.id)).toBe(NOW + 1);
     });
 
-    const svc2 = new InvoiceService({
-      invoices: drizzleInvoiceRepo,
-      links,
-      webhooks: fakeWebhookRepo,
-      webhookSender: sender,
-      invoicesEnabled: true,
+    it("one failing invoice does not stop the others, and the log has no client data", async () => {
+      const bad = await invoiceOn({ dueAt: 100 });
+      const good = await invoiceOn({ dueAt: 200 });
+      const real = sender.enqueue.bind(sender);
+      vi.spyOn(sender, "enqueue").mockImplementation(async (hooks, linkId, event) => {
+        if (linkId === bad.link!.id) throw new Error("queue write failed");
+        return real(hooks, linkId, event);
+      });
+
+      expect(await service.sweepOverdue(NOW)).toBe(1);
+
+      expect(await notifiedAt(bad.invoice.id)).toBeNull();
+      expect(await notifiedAt(good.invoice.id)).toBe(NOW);
+      expect(logs).toHaveLength(1);
+      expect(logs[0]).toContain(bad.invoice.id);
+      for (const secret of [CLIENT_NAME, CLIENT_EMAIL, CLIENT_ADDRESS]) expect(logs[0]).not.toContain(secret);
     });
 
-    const now = 2000;
-    // Run two sweeps concurrently
-    const [res1, res2] = await Promise.all([
-      svc1.sweepOverdue(now),
-      svc2.sweepOverdue(now),
-    ]);
+    it("a release only undoes the claim it made", async () => {
+      const { invoice } = await invoiceOn();
+      await invoices.claimOverdueNotification(invoice.id, NOW);
+      await invoices.releaseOverdueClaim(invoice.id, NOW + 5);
+      expect(await notifiedAt(invoice.id)).toBe(NOW);
+      await invoices.releaseOverdueClaim(invoice.id, NOW);
+      expect(await notifiedAt(invoice.id)).toBeNull();
+    });
 
-    // Exactly one sweep claimed and notified the row
-    expect(res1 + res2).toBe(1);
-    expect(fakeWebhookRepo.queued).toHaveLength(1);
+    it("a seller with no webhook is claimed once and never comes back", async () => {
+      const lonely = await ctx.sellers.createIfAbsent("GNOWEBHOOKSELLERWALLETFORINVOICETESTS");
+      const { invoice } = await invoiceOn({ sellerId: lonely.id });
 
-    const row = await drizzleInvoiceRepo.findById("inv_real_concurrent");
-    expect(row?.overdueNotifiedAt).toBe(now);
+      expect(await service.sweepOverdue(NOW)).toBe(1);
+      expect(await notifiedAt(invoice.id)).toBe(NOW);
+      expect(await queued()).toHaveLength(0);
+
+      // A webhook registered afterwards does not get the old event replayed.
+      await ctx.webhooks.create({
+        sellerId: lonely.id,
+        url: "https://late.example.com/webhooks",
+        secret: "sec_late_12345678901234567890123456",
+      });
+      expect(await service.sweepOverdue(NOW + 1)).toBe(0);
+      expect(await queued()).toHaveLength(0);
+    });
   });
 });
 
-describe("WatcherLoop tick integration with sweepOverdue", () => {
-  it("an invoice whose link was paid in the same tick (payment matching, then sweep) never fires", async () => {
-    const { db, client } = createDb(":memory:");
-    await bootstrap(client);
-
-    const sellers = new DrizzleSellerRepository(db);
-    const seller = await sellers.createIfAbsent("GABCDEFGHIJKLMNOPQRSTUVWXYZ234567ABCDEFGHIJKLMNOPQRSTUV");
-    const links = new DrizzleLinkRepository(db);
-
-    const link = await links.create({
-      id: "lnk_tick_1",
-      reference: "ref_tick_1",
-      sellerId: seller.id,
-      destination: DEST,
-      muxedId: null,
-      title: "Invoice link",
-      amount: "100.00",
-      asset: { code: "USDC", issuer: ISSUER },
-      expiresAt: null,
+describe("WatcherLoop tick with sweepOverdue", () => {
+  function loopWith(over: { invoiceService?: InvoiceService; invoicesEnabled?: boolean }) {
+    const order: string[] = [];
+    const sweepExpired = vi.fn(async () => {
+      order.push("sweepExpired");
+      return 0;
     });
-
-    const drizzleInvoiceRepo = new DrizzleInvoiceRepository(db);
-    await drizzleInvoiceRepo.create({
-      id: "inv_tick_1",
-      sellerId: seller.id,
-      linkId: link.id,
-      number: "INV-TICK-1",
-      total: "100.00",
-      assetCode: "USDC",
-      status: "open",
-      dueAt: 1000,
-    });
-
-    const fakeWebhookRepo = new FakeWebhookRepo();
-    await fakeWebhookRepo.create({
-      sellerId: seller.id,
-      url: "https://seller.example.com/hooks",
-      secret: "sec_12345678901234567890123456789012",
-    });
-    const sender = new WebhookSender(fakeWebhookRepo);
-
-    const invoiceService = new InvoiceService({
-      invoices: drizzleInvoiceRepo,
-      links,
-      webhooks: fakeWebhookRepo,
-      webhookSender: sender,
-      invoicesEnabled: true,
-    });
-
-    // Simulate payment matched during the tick before sweep runs
-    link.status = "paid";
-    link.paidAmount = "100.00";
-    await links.save(link);
-
-    // Now sweep runs at the end of the tick
-    const notified = await invoiceService.sweepOverdue(2000);
-    expect(notified).toBe(0);
-    expect(fakeWebhookRepo.queued).toHaveLength(0);
-
-    const reloaded = await drizzleInvoiceRepo.findById("inv_tick_1");
-    expect(reloaded?.overdueNotifiedAt).toBeNull();
-  });
-
-  it("watcher loop skips sweepOverdue when invoicesEnabled=false", async () => {
-    const fakeService = {
-      sweepExpired: vi.fn().mockResolvedValue(0),
-    } as unknown as LinkService;
-
-    const fakeInvoiceService = {
-      sweepOverdue: vi.fn().mockResolvedValue(0),
-    } as unknown as InvoiceService;
-
+    const log = vi.fn();
     const loop = new WatcherLoop({
-      watcher: {
-        fetchSince: vi.fn().mockResolvedValue([]),
-      } as any,
-      links: new FakeLinkRepo(),
-      state: {
-        getCursor: vi.fn().mockResolvedValue("0"),
-        saveCursor: vi.fn().mockResolvedValue(undefined),
-        isProcessed: vi.fn().mockResolvedValue(false),
-        markProcessed: vi.fn().mockResolvedValue(undefined),
-      } as any,
-      service: fakeService,
-      invoiceService: fakeInvoiceService,
-      invoicesEnabled: false,
+      watcher: { fetchSince: vi.fn().mockResolvedValue([]) } as never,
+      links: { activeDestinations: vi.fn().mockResolvedValue([]) } as never,
+      state: {} as never,
+      service: { sweepExpired } as unknown as LinkService,
       pollMs: 1000,
+      log,
+      ...over,
+    });
+    return { loop, sweepExpired, log, order };
+  }
+
+  it("runs after the expiry sweep, so after payment matching", async () => {
+    let order: string[] = [];
+    const sweepOverdue = vi.fn(async () => {
+      order.push("sweepOverdue");
+      return 2;
+    });
+    const built = loopWith({ invoicesEnabled: true, invoiceService: { sweepOverdue } as unknown as InvoiceService });
+    order = built.order;
+
+    await built.loop.runOnce();
+
+    expect(order).toEqual(["sweepExpired", "sweepOverdue"]);
+  });
+
+  it("skips the sweep when invoices are disabled", async () => {
+    const sweepOverdue = vi.fn().mockResolvedValue(0);
+    const { loop, sweepExpired } = loopWith({
+      invoicesEnabled: false,
+      invoiceService: { sweepOverdue } as unknown as InvoiceService,
     });
 
     await loop.runOnce();
 
-    expect(fakeService.sweepExpired).toHaveBeenCalled();
-    expect(fakeInvoiceService.sweepOverdue).not.toHaveBeenCalled();
+    expect(sweepExpired).toHaveBeenCalled();
+    expect(sweepOverdue).not.toHaveBeenCalled();
+  });
+
+  it("a sweep that throws is logged and does not break the tick", async () => {
+    const sweepOverdue = vi.fn().mockRejectedValue(new Error("database is locked"));
+    const { loop, sweepExpired, log } = loopWith({
+      invoicesEnabled: true,
+      invoiceService: { sweepOverdue } as unknown as InvoiceService,
+    });
+
+    await expect(loop.runOnce()).resolves.toBeUndefined();
+    await expect(loop.runOnce()).resolves.toBeUndefined();
+
+    expect(sweepOverdue).toHaveBeenCalledTimes(2);
+    expect(sweepExpired).toHaveBeenCalledTimes(2);
+    expect(log).toHaveBeenCalledWith(expect.stringContaining("overdue sweep error"));
+  });
+
+  it("a failing expiry sweep does not stop the overdue sweep", async () => {
+    const sweepOverdue = vi.fn().mockResolvedValue(0);
+    const { loop, sweepExpired } = loopWith({
+      invoicesEnabled: true,
+      invoiceService: { sweepOverdue } as unknown as InvoiceService,
+    });
+    sweepExpired.mockRejectedValue(new Error("boom"));
+
+    await loop.runOnce();
+
+    expect(sweepOverdue).toHaveBeenCalledTimes(1);
   });
 });
