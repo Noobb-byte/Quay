@@ -181,6 +181,73 @@ describe("api.quoteCashOut and api.cashOut", () => {
   });
 });
 
+describe("api.getPayOptions", () => {
+  const realFetch = globalThis.fetch;
+  const ACCOUNT = "GBBD47IF6LWK7P7MDEVSCWR7DPUWV3NY3DTQEVFL4NAT4AQH3ZLLFLA5";
+
+  afterEach(() => {
+    globalThis.fetch = realFetch;
+    vi.restoreAllMocks();
+  });
+
+  it("calls GET /links/:id/pay-options with the account in the query and returns the options", async () => {
+    const payload = {
+      linkAsset: { code: "USDC", issuer: ACCOUNT },
+      amount: "10",
+      options: [
+        {
+          sourceAsset: { code: "XLM", issuer: null },
+          sourceAmount: "24.1234567",
+          sendMax: "24.3646913",
+          path: [],
+          quotedAt: 1763560000000,
+          expiresAt: 1763560030000,
+        },
+      ],
+    };
+    const fetchMock = vi.fn(async () => new Response(JSON.stringify(payload), { status: 200 }));
+    globalThis.fetch = fetchMock as unknown as typeof fetch;
+
+    const result = await api.getPayOptions("lnk_1", ACCOUNT);
+
+    expect(result).toEqual(payload);
+    const [url, init] = fetchMock.mock.calls[0] as unknown as [string, RequestInit];
+    expect(url).toBe(`${apiBase()}/links/lnk_1/pay-options?account=${ACCOUNT}`);
+    expect(init.method).toBeUndefined();
+    // A quote stands for seconds: the request must not be answered from a cache.
+    expect(init.cache).toBe("no-store");
+  });
+
+  it("encodes the account, so nothing typed into it can add to the query", async () => {
+    const fetchMock = vi.fn(async () => new Response('{"error":"invalid_account"}', { status: 400 }));
+    globalThis.fetch = fetchMock as unknown as typeof fetch;
+
+    await expect(api.getPayOptions("lnk_1", "G A&account=GOTHER#x")).rejects.toBeInstanceOf(CheckoutError);
+    const [url] = fetchMock.mock.calls[0] as unknown as [string, RequestInit];
+    expect(url).toBe(`${apiBase()}/links/lnk_1/pay-options?account=G%20A%26account%3DGOTHER%23x`);
+  });
+
+  it("keeps the status and what the refusal carries, so a caller can tell off from down", async () => {
+    const refusal = async (status: number, body: Record<string, unknown>) => {
+      globalThis.fetch = vi.fn(async () => new Response(JSON.stringify(body), { status })) as unknown as typeof fetch;
+      return api.getPayOptions("lnk_1", ACCOUNT).then(
+        () => null,
+        (err: unknown) => err as CheckoutError,
+      );
+    };
+
+    const off = await refusal(501, { error: "path_payments_disabled" });
+    expect(off).toBeInstanceOf(CheckoutError);
+    expect(off!.status).toBe(501);
+    expect(off!.message).toContain("path_payments_disabled");
+
+    const down = await refusal(503, { error: "horizon_unavailable", retryable: true });
+    expect(down!.status).toBe(503);
+    expect(down!.message).toContain("horizon_unavailable");
+    expect(down!.details).toEqual({ retryable: true });
+  });
+});
+
 describe("classifyError", () => {
   const rows: Array<[string, number, Record<string, unknown>, ApiErrorCode]> = [
     // Existing branches (no behaviour change)
@@ -433,7 +500,41 @@ const EVERY_ERROR_CODE: Record<ApiErrorCode, true> = {
   quote_expired: true,
   request_in_progress: true,
   challenge_rejected: true,
+  refunds_disabled: true,
+  refund_destination_cannot_receive: true,
+  refund_exceeds_refundable: true,
+  refund_expired: true,
+  refund_not_prepared: true,
+  invalid_refund_amount: true,
+  invalid_memo: true,
+  malformed_xdr: true,
+  invalid_operations: true,
+  source_mismatch: true,
+  transaction_mismatch: true,
+  fee_bump_not_supported: true,
 };
+
+// The bodies and statuses the refund routes actually answer with.
+describe("classifyError for the refund routes", () => {
+  it.each([
+    [409, { error: "refund_expired" }, "refund_expired"],
+    [409, { error: "refund_not_prepared", status: "failed" }, "refund_not_prepared"],
+    [409, { error: "refund_exceeds_refundable", refundable: "6" }, "refund_exceeds_refundable"],
+    [409, { error: "payment_rejected", reason: "payment_rejected" }, "payment_rejected"],
+    [409, { error: "payment_rejected", reason: "insufficient_balance" }, "insufficient_balance"],
+    [409, { error: "payment_rejected", reason: "missing_trustline" }, "missing_trustline"],
+    [400, { error: "transaction_mismatch", field: "hash" }, "transaction_mismatch"],
+    [400, { error: "source_mismatch", field: "source" }, "source_mismatch"],
+    [400, { error: "invalid_operations", field: "operations" }, "invalid_operations"],
+    [400, { error: "malformed_xdr" }, "malformed_xdr"],
+    [400, { error: "fee_bump_not_supported" }, "fee_bump_not_supported"],
+    [400, { error: "invalid_memo" }, "invalid_memo"],
+    [422, { error: "refund_destination_cannot_receive", reason: "no_trustline" }, "refund_destination_cannot_receive"],
+    [501, { error: "refunds_disabled" }, "refunds_disabled"],
+  ] as [number, Record<string, unknown>, ApiErrorCode][])("%i %j -> %s", (status, body, code) => {
+    expect(classifyError(status, body)).toBe(code);
+  });
+});
 
 const ALL_ERROR_CODES = Object.keys(EVERY_ERROR_CODE) as ApiErrorCode[];
 

@@ -1,3 +1,4 @@
+import { z } from "zod";
 import { Hono, type MiddlewareHandler } from "hono";
 import {
   createLinkSchema,
@@ -5,15 +6,54 @@ import {
   cashOutQuoteQuerySchema,
   transferSentSchema,
   submitPaymentSchema,
+  linkRefundSummary,
+  submitRefundSchema,
   OffRampDisabledError,
+  type LinkPaymentRecord,
   type PaymentLink,
 } from "@checkout/core";
 import type { Container } from "../services/container";
 import { HttpError } from "../services/link-service";
+import { paidWithFor, paidWithLabel, type PaidWithEntry } from "../services/paid-with";
 import { buildAuthMiddleware, requireScope, type AuthVariables } from "../middleware/auth";
 import { idempotency } from "../middleware/idempotency";
 import { getLogger } from "../request-context";
 import { env } from "../env";
+import { refundsGate } from "../middleware/refunds-gate";
+
+// The body of POST /links/:id/refunds (issue 4.59). The amount and the memo are
+// checked for meaning by the service; this only fixes the shape.
+const prepareRefundSchema = z
+  .object({
+    payment: z.string().min(3).max(200),
+    amount: z.string().min(1).max(40),
+    memo: z.string().min(1).max(64).optional(),
+    memoType: z.enum(["text", "id", "hash"]).optional(),
+  })
+  .strict();
+
+/** The refund-facing shape of a recorded payment. Legacy rows have no operation id. */
+function toRefundPaymentView(payment: LinkPaymentRecord) {
+  return {
+    linkId: payment.linkId,
+    txHash: payment.txHash,
+    operationId: payment.operationId || null,
+    payer: payment.payer,
+    amount: payment.amount,
+    asset: payment.asset,
+    ledger: payment.ledger || null,
+    createdAt: payment.createdAt,
+  };
+}
+
+async function refundSummaryFor(c: Container, linkId: string) {
+  const [payments, refunds] = await Promise.all([
+    c.links.listPaymentsForLink(linkId),
+    // Through the service, which releases expired unsigned refunds first.
+    c.service.listLinkRefunds(linkId),
+  ]);
+  return linkRefundSummary(payments, refunds);
+}
 
 export function linkRoutes(c: Container, strictRateLimit: MiddlewareHandler): Hono<{ Variables: AuthVariables }> {
   const app = new Hono<{ Variables: AuthVariables }>();
@@ -64,9 +104,20 @@ export function linkRoutes(c: Container, strictRateLimit: MiddlewareHandler): Ho
   // `link.created` events symmetrically, the same way POST /:id/cash-out
   // includes linkId in every route-level line.)
 
-  // List the seller's links.
+  // List the seller's links. Paid links carry their refund totals when refunds
+  // are enabled, so the payments list can hide Refund once nothing is left
+  // (issue 5.44) without a request per row.
   app.get("/", auth, async (ctx) => {
-    return ctx.json({ links: await c.service.listLinks(ctx.get("seller").id) });
+    const links = await c.service.listLinks(ctx.get("seller").id);
+    if (!env.refundsEnabled) return ctx.json({ links });
+    const withRefunds = await Promise.all(
+      links.map(async (link) =>
+        link.paidAmount
+          ? { ...link, refundSummary: await refundSummaryFor(c, link.id) }
+          : link,
+      ),
+    );
+    return ctx.json({ links: withRefunds });
   });
 
   const DATE_ONLY = /^\d{4}-\d{2}-\d{2}$/;
@@ -107,7 +158,12 @@ export function linkRoutes(c: Container, strictRateLimit: MiddlewareHandler): Ho
       filtered = filtered.filter((l) => l.createdAt <= toMs);
     }
 
-    const csv = LINKS_CSV_HEADER + filtered.map(linkToCsvRow).join("\n");
+    const rows = await Promise.all(
+      filtered.map(async (l) =>
+        linkToCsvRow(l, paidWithFor(await c.links.listPaymentsForLink(l.id))),
+      ),
+    );
+    const csv = LINKS_CSV_HEADER + rows.join("\n");
 
     return ctx.newResponse(csv, 200, {
       "content-type": "text/csv; charset=utf-8",
@@ -245,6 +301,29 @@ export function linkRoutes(c: Container, strictRateLimit: MiddlewareHandler): Ho
   // guard mounted here, any key carrying only the default
   // links:read/links:write/webhooks:manage set could cash a paid link out — the
   // scope was documented and enforced nowhere.
+  // Which assets this buyer can pay the link with, and how much of each (issue
+  // 4.64). Public, like the submit route below: the caller is a buyer holding
+  // a link. Strict-rate-limited, because every call is a path search on
+  // Horizon. The answer is a price that stands for seconds, so nothing may
+  // cache it, a refusal included.
+  app.get("/:id/pay-options", strictRateLimit, async (ctx) => {
+    ctx.header("Cache-Control", "no-store");
+    try {
+      const result = await c.service.getPayOptions(ctx.req.param("id"), ctx.req.query("account") ?? "", {
+        logger: getLogger(ctx),
+      });
+      return ctx.json(result, 200);
+    } catch (err) {
+      if (err instanceof HttpError) {
+        return ctx.json(
+          { error: err.message, ...(err.extra ?? {}) },
+          err.status as 400 | 404 | 409 | 501 | 502 | 503,
+        );
+      }
+      throw err;
+    }
+  });
+
   // Relay a transaction the buyer signed in their own wallet (issue #31).
   // Public and strict-rate-limited: the payer is a buyer holding a link, not an
   // authenticated seller, so there is no account to gate on. The XDR itself is
@@ -259,7 +338,7 @@ export function linkRoutes(c: Container, strictRateLimit: MiddlewareHandler): Ho
       return ctx.json(result, 200);
     } catch (err) {
       if (err instanceof HttpError) {
-        return ctx.json({ error: err.message, ...(err.extra ?? {}) }, err.status as 400 | 404 | 409 | 502);
+        return ctx.json({ error: err.message, ...(err.extra ?? {}) }, err.status as 400 | 404 | 409 | 502 | 503);
       }
       throw err;
     }
@@ -370,14 +449,164 @@ export function linkRoutes(c: Container, strictRateLimit: MiddlewareHandler): Ho
     // SEP-24 `incomplete` reads as "waiting on you" in the UI, while the
     // mapped offrampStatus stays `pending`.
     const offrampExternalStatus = await c.service.getOffRampExternalStatus(result.link);
+    const refundData = await (async () => {
+      if (!env.refundsEnabled || !result.link.paidAmount) return {};
+      const [payments, refunds] = await Promise.all([
+        c.links.listPaymentsForLink(result.link.id),
+        c.service.listLinkRefunds(result.link.id),
+      ]);
+      return {
+        payments: payments.map(toRefundPaymentView),
+        // Every refund of this link, oldest first (issue 5.45): the timeline
+        // reads the state each one is in now.
+        refunds: [...refunds].sort((a, b) => a.createdAt - b.createdAt),
+        refundSummary: linkRefundSummary(payments, refunds),
+      };
+    })();
     return ctx.json({
       link: result.link,
       request: result.request,
       deliveries,
       offrampExternalStatus,
       offrampPoll,
+      ...refundData,
     });
   });
+
+  // Every refund route mounts this first (issue 8.29): 501 while
+  // REFUNDS_ENABLED is off, before asking who is calling.
+  const refundsFlag = refundsGate(env.refundsEnabled);
+
+  // The payments a refund is made against (issue 4.58 / 5.44). Seller-only and
+  // gated exactly like the refund preflight: a refund names one of these rows.
+  app.get("/:id/payments", refundsFlag, auth, requireScope("refunds:initiate"), async (ctx) => {
+    const linkId = ctx.req.param("id");
+    const existing = await c.service.getLink(linkId);
+    if (!existing) return ctx.json({ error: "not_found" }, 404);
+    if (existing.link.sellerId !== ctx.get("seller").id) {
+      // 404, not 403: confirming the id would leak another seller's link.
+      return ctx.json({ error: "not_found" }, 404);
+    }
+    const payments = await c.links.listPaymentsForLink(linkId);
+    return ctx.json({ payments: payments.map(toRefundPaymentView) });
+  });
+
+  // Refund status for the seller's sheet and confirmation poll (issue 5.45).
+  app.get("/:id/refunds", refundsFlag, auth, requireScope("refunds:initiate"), async (ctx) => {
+    const linkId = ctx.req.param("id");
+    const existing = await c.service.getLink(linkId);
+    if (!existing) return ctx.json({ error: "not_found" }, 404);
+    if (existing.link.sellerId !== ctx.get("seller").id) {
+      return ctx.json({ error: "not_found" }, 404);
+    }
+    const [payments, refunds] = await Promise.all([
+      c.links.listPaymentsForLink(linkId),
+      c.service.listLinkRefunds(linkId),
+    ]);
+    return ctx.json({ refunds, summary: linkRefundSummary(payments, refunds) });
+  });
+
+
+  // Refund destination preflight (issue 4.63 / #534). Seller-only, same
+  // ownership rule as cash-out: 404, not 403, when the link is missing or
+  // belongs to someone else (issue #41).
+  app.get("/:id/refunds/preflight", refundsFlag, auth, requireScope("refunds:initiate"), async (ctx) => {
+    const linkId = ctx.req.param("id");
+    const payment = ctx.req.query("payment");
+    const amount = ctx.req.query("amount");
+    if (!payment || !amount) {
+      return ctx.json({ error: "invalid_query", message: "payment and amount are required" }, 400);
+    }
+    try {
+      const existing = await c.service.getLink(linkId);
+      if (!existing) return ctx.json({ error: "not_found" }, 404);
+      if (existing.link.sellerId !== ctx.get("seller").id) {
+        // 404, not 403: telling a stranger "this exists but is not yours" confirms
+        // the id and leaks the link's existence (issue #41).
+        return ctx.json({ error: "not_found" }, 404);
+      }
+      const result = await c.service.refundPreflight(linkId, payment, amount);
+      if (!result.ok) {
+        return ctx.json(
+          { error: "refund_destination_cannot_receive", reason: result.reason, message: result.message },
+          422,
+        );
+      }
+      return ctx.json({ ok: true, destination: result.destination, memoRequired: result.memoRequired });
+    } catch (err) {
+      if (err instanceof HttpError) {
+        return ctx.json({ error: err.message, ...(err.extra ?? {}) }, err.status as 400 | 404);
+      }
+      throw err;
+    }
+  });
+
+  // Prepare a refund (issue 4.59 / #535): the unsigned transaction for the
+  // seller's wallet to sign. Same gate, scope and ownership rule as the
+  // preflight above; idempotent, so a retried request with the same
+  // Idempotency-Key gets the same refund back and reserves nothing twice.
+  app.post(
+    "/:id/refunds",
+    refundsFlag,
+    strictRateLimit,
+    auth,
+    requireScope("refunds:initiate"),
+    idempotent,
+    async (ctx) => {
+      const linkId = ctx.req.param("id");
+      const parsed = prepareRefundSchema.safeParse(await safeJson(ctx));
+      if (!parsed.success) return ctx.json({ error: "invalid_body", issues: parsed.error.issues }, 400);
+      try {
+        const existing = await c.service.getLink(linkId);
+        if (!existing) return ctx.json({ error: "not_found" }, 404);
+        if (existing.link.sellerId !== ctx.get("seller").id) {
+          // 404, not 403: see the preflight route (issue #41).
+          return ctx.json({ error: "not_found" }, 404);
+        }
+        return ctx.json(await c.service.prepareRefund(linkId, parsed.data), 201);
+      } catch (err) {
+        if (err instanceof HttpError) {
+          return ctx.json({ error: err.message, ...(err.extra ?? {}) }, err.status as 400 | 404 | 409 | 422 | 501);
+        }
+        throw err;
+      }
+    },
+  );
+
+  // Relay the refund transaction the seller signed in their own wallet (issue
+  // 4.60). The service proves the envelope is exactly the transaction 4.59
+  // prepared before Horizon sees it. 202 means Horizon gave no definite answer:
+  // the refund stays `submitted` and the ledger decides.
+  app.post(
+    "/:id/refunds/:refundId/submit",
+    refundsFlag,
+    strictRateLimit,
+    auth,
+    requireScope("refunds:initiate"),
+    async (ctx) => {
+      const parsed = submitRefundSchema.safeParse(await safeJson(ctx));
+      if (!parsed.success) return ctx.json({ error: "invalid_body", issues: parsed.error.issues }, 400);
+      const linkId = ctx.req.param("id");
+      try {
+        // Ownership first: a link id alone must not let one seller submit a
+        // refund against another seller's link (issue #41).
+        const existing = await c.service.getLink(linkId);
+        if (!existing) return ctx.json({ error: "not_found" }, 404);
+        if (existing.link.sellerId !== ctx.get("seller").id) {
+          return ctx.json({ error: "not_found" }, 404);
+        }
+        const result = await c.service.submitRefund(linkId, ctx.req.param("refundId"), parsed.data.signedXdr, {
+          logger: getLogger(ctx),
+        });
+        return ctx.json(result, result.outcome === "unknown" ? 202 : 200);
+      } catch (err) {
+        if (err instanceof HttpError) {
+          return ctx.json({ error: err.message, ...(err.extra ?? {}) }, err.status as 400 | 404 | 409 | 501);
+        }
+        throw err;
+      }
+    },
+  );
 
   // Seller voids a link they created by mistake. Idempotent: cancelling an
   // already-`cancelled` link is a successful no-op. Any state from which
@@ -434,15 +663,20 @@ export function toCheckoutView(link: PaymentLink) {
 }
 
 /**
- * Header of `GET /links/export/csv`. `offramp_status` is last so existing consumers that read the
- * earlier columns by position keep working. It separates a cash-out that is waiting for the seller's
- * on-chain transfer (`awaiting_transfer`) from one the anchor is paying out (`pending`); `status`
- * alone reads `offramp_pending` for both.
+ * Header of `GET /links/export/csv`. New columns go last, so existing consumers that read the
+ * earlier columns by position keep working.
+ *
+ * `offramp_status` separates a cash-out that is waiting for the seller's on-chain transfer
+ * (`awaiting_transfer`) from one the anchor is paying out (`pending`); `status` alone reads
+ * `offramp_pending` for both.
+ *
+ * `paid_with` is what the buyer spent on each path payment (`24.1234567 XLM`, several joined
+ * with `; `), empty when every payment was a plain payment (issue 4.66).
  */
 export const LINKS_CSV_HEADER =
-  "id,reference,title,amount,asset,status,payer,tx_hash,paid_amount,created_at,updated_at,offramp_status\n";
+  "id,reference,title,amount,asset,status,payer,tx_hash,paid_amount,created_at,updated_at,offramp_status,paid_with\n";
 
-export function linkToCsvRow(l: PaymentLink): string {
+export function linkToCsvRow(l: PaymentLink, paidWith: PaidWithEntry[] | null = null): string {
   return [
     l.id,
     l.reference,
@@ -456,6 +690,7 @@ export function linkToCsvRow(l: PaymentLink): string {
     new Date(l.createdAt).toISOString(),
     new Date(l.updatedAt).toISOString(),
     l.offrampStatus ?? "",
+    csvCell(paidWithLabel(paidWith)),
   ].join(",");
 }
 

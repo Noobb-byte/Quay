@@ -74,12 +74,20 @@ export const linkPayments = sqliteTable("link_payments", {
    *  this column existed — see `migrateLegacyLinkPaymentsTable`. */
   operationId: text("operation_id"),
   payer: text("payer").notNull(),
+  /** The payer's M-address when the payment came from one (issue 2.14). */
+  payerMuxed: text("payer_muxed"),
   amount: text("amount").notNull(),
   assetCode: text("asset_code").notNull(),
   assetIssuer: text("asset_issuer"), // null = native XLM
   /** Ledger the payment settled in. Nullable: rows written before the column
    *  existed have no value. */
   ledger: integer("ledger"),
+  /** What the payer actually spent when this was a path payment (issue 4.66).
+   *  All three are NULL for a plain payment and for rows written before they
+   *  existed — those read back as plain payments. */
+  sourceAssetCode: text("source_asset_code"),
+  sourceAssetIssuer: text("source_asset_issuer"), // null = native XLM
+  sourceAmount: text("source_amount"),
   createdAt: integer("created_at").notNull(),
 }, (table) => [
   index("link_payments_link_id_idx").on(table.linkId),
@@ -110,6 +118,10 @@ export const refunds = sqliteTable("refunds", {
   assetIssuer: text("asset_issuer"), // null = native XLM
   /** prepared | submitted | confirmed | failed (REFUND_STATUSES). */
   status: text("status").notNull(),
+  /** Hash of the unsigned transaction handed to the seller to sign (issue
+   *  4.59). Signing does not change a transaction's hash, so 4.60 requires the
+   *  signed XDR to hash to this. */
+  unsignedTxHash: text("unsigned_tx_hash"),
   /** The refund transaction's hash; null until submitted. Unique when set. */
   txHash: text("tx_hash"),
   failureReason: text("failure_reason"),
@@ -494,28 +506,45 @@ export const piiAudit = sqliteTable("pii_audit", {
 ]);
 
 /**
- * Invoices (issues 4.67, 4.70).
- * Status lifecycle: draft -> open -> paid | void
- * Note: `overdue` is derived (open, unpaid, now > due_at) and never stored directly.
+ * Invoices (issue 4.67). A draft has no number and no link; issuing gives it
+ * both. The client is not a Quay user, so their email and address are stored
+ * encrypted (`encryptSecret`); the client name and the line items are what
+ * the public invoice page shows.
  */
 export const invoices = sqliteTable("invoices", {
   id: text("id").primaryKey(),
   sellerId: text("seller_id").notNull(),
-  linkId: text("link_id").notNull(),
-  number: text("number").notNull(),
-  clientName: text("client_name"),
-  clientEmail: text("client_email"),
-  total: text("total").notNull(),
+  /** INV-0001, per seller. Null until the invoice is issued. */
+  number: text("number"),
+  /** The payment link created when the invoice is issued. */
+  linkId: text("link_id"),
+  clientName: text("client_name").notNull(),
+  clientEmailEncrypted: text("client_email_encrypted"),
+  clientAddressEncrypted: text("client_address_encrypted"),
+  notes: text("notes"),
   assetCode: text("asset_code").notNull(),
-  assetIssuer: text("asset_issuer"),
-  status: text("status", { enum: ["draft", "open", "paid", "void"] }).notNull().default("open"),
+  /** JSON InvoiceLineItem[]. */
+  lineItems: text("line_items").notNull(),
+  total: text("total").notNull(),
+  issuedAt: integer("issued_at"),
   dueAt: integer("due_at").notNull(),
+  /** draft | open | void (InvoiceState). Paid and overdue are derived. */
+  state: text("state").notNull(),
   overdueNotifiedAt: integer("overdue_notified_at"),
   createdAt: integer("created_at").notNull(),
   updatedAt: integer("updated_at").notNull(),
 }, (table) => [
-  index("invoices_seller_id_idx").on(table.sellerId),
-  index("invoices_link_id_idx").on(table.linkId),
-  index("invoices_status_due_at_notified_idx").on(table.status, table.dueAt, table.overdueNotifiedAt),
+  // SQLite treats NULLs as distinct, so drafts, which have no number, never collide.
+  uniqueIndex("invoices_seller_number_unique").on(table.sellerId, table.number),
+  index("invoices_seller_created_idx").on(table.sellerId, table.createdAt),
 ]);
+
+/**
+ * Per-seller counter for sequential invoice numbers (issue 4.68).
+ * Incremented atomically via INSERT ... ON CONFLICT DO UPDATE ... RETURNING.
+ */
+export const invoiceCounters = sqliteTable("invoice_counters", {
+  sellerId: text("seller_id").primaryKey(),
+  lastNumber: integer("last_number").notNull(),
+});
 

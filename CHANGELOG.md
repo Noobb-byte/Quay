@@ -48,6 +48,12 @@ operator or integrator can observe are repeated here.
 
 ### New or changed environment variables
 
+- `REFUNDS_ENABLED` (API) and `NEXT_PUBLIC_REFUNDS_ENABLED` (web), both default
+  **off** (`1` or `true` turns them on). Seller-signed refunds are being built
+  over several PRs; while the flag is off every refund route answers
+  `501 refunds_disabled` and the dashboard hides the refund UI. `main` keeps it
+  off until the testnet end-to-end refund test passes (issue 5.46).
+
 - `KYC_ENCRYPTION_KEY` is **required** whenever `OFFRAMP` is `testanchor` or
   `anchor` (the API refuses to boot without it). `KYC_ENCRYPTION_KEY_PREVIOUS`
   is optional, for key rotation.
@@ -70,16 +76,48 @@ operator or integrator can observe are repeated here.
 - `TELEMETRY_TOKEN` now also gates `GET /telemetry/pii-audit`.
 - `OFFRAMP_INTERACTIVE_TIMEOUT_MS` (default 1 hour): how long a SEP-24 job may
   sit at `incomplete` before it is failed as abandoned.
+- `REFUND_POLL_INTERVAL_MS` (default `15000`): how often the refund
+  confirmation poller asks Horizon whether a submitted refund's transaction
+  landed. The poller only runs when `REFUNDS_ENABLED` is on.
 - `KYC_RETENTION_DAYS` (default 730) for the KYC and profile data retention
   purge; `SHUTDOWN_TIMEOUT_MS` (default 5000) now bounds graceful shutdown.
 - `pnpm secrets:mainnet` no longer generates `DEFAULT_SELLER_*` keys.
 - `STELLAR_NETWORK` is no longer read by the web app; the explorer follows
   `NEXT_PUBLIC_STELLAR_NETWORK`.
+- `PATH_PAYMENTS_SOURCE_ASSETS` (default `native`) and `PATH_QUOTE_TTL_MS`
+  (default `30000`, a whole number from `1000` to `300000`): which assets a
+  buyer may be quoted in by `GET /links/:id/pay-options`, as a comma-separated
+  list of `native` and `CODE:ISSUER`, and how long such a quote stands. A
+  malformed value stops the API from booting.
 
 The authoritative list is [`.env.example`](./.env.example); `pnpm
 docs:check-env-docs` keeps it in step with the code.
 
 ### Added
+
+- Refund status on the link page and the receipt (issue #541), only while
+  `REFUNDS_ENABLED` is on: `GET /links/:id/detail` returns the link's `refunds`,
+  `GET /r/:reference` returns `refundedAmount` and the confirmed `refunds`
+  (`amount` and `txHash` only), and the web shows a "Refunded" or "Part refunded"
+  badge, refund events in the timeline and a "Refunded" line on the receipt.
+- A submitted refund is now confirmed from the ledger (issue #538): the API
+  polls Horizon for its transaction, marks it `confirmed` when the payment
+  matches the prepared destination, asset, amount and memo, and marks it
+  `failed` with Horizon's result code, `ledger_mismatch`, or
+  `not_found_on_ledger` (after ten minutes) otherwise. Sellers no longer see a
+  refund stay `submitted` forever.
+
+- Widget: `Quay.open({ payWith: "link-asset" })`, or
+  `data-quay-pay-with="link-asset"` on a button, hides the asset choice for that
+  checkout (issue 5.49). The embed layout is tighter so the choice and the pay
+  button fit 440x680.
+
+- Checkout shows the buyer the other assets they could pay with when path
+  payments are enabled (issue 5.47): the link asset first, then each quote with
+  its "about" and "at most" figures and a countdown, re-quoting when the quote
+  expires. **Choosing another asset is not payable yet**: paying with one says
+  so and names the link asset to use instead, until the path payment itself is
+  built (5.48). The QR code still pays in the link asset.
 
 - The network a deployment settles on is now stated on the checkout masthead,
   the dashboard, the link detail header and the demo page: `Mainnet`, or
@@ -129,9 +167,19 @@ docs:check-env-docs` keeps it in step with the code.
   testanchor (auth, KYC, quote, withdraw, transfer, settlement).
 - Playwright payment-loop end-to-end tests and the `pnpm sweep` pre-entry ritual.
 - Widget API and `postMessage` contract docs; `apps/web` README.
+- `GET /links/:id/pay-options?account=G...`: what a buyer's account can pay a
+  link with besides the link's own asset, and how much of each, quoted for the
+  outstanding amount. It answers `501 path_payments_disabled` unless paying
+  with another asset is switched on, which it is not by default.
 
 ### Changed
 
+- `PATH_PAYMENTS_MAX_PRICE_IMPACT_BPS` is now enforced: `GET /links/:id/pay-options`
+  leaves out paths on a market too thin for the amount, and answers
+  `"reason": "no_path"` when none survives (issue 2.18).
+- **Uptime checks and `pnpm e2e:live` now default to mainnet only.** Testnet is
+  checked only when `UPTIME_TESTNET_API_URL` (or `UPTIME_API_URL`) is set, the
+  README badges read the mainnet checks, and a cold API gets one 60 s retry.
 - **Documentation updated for mainnet dashboard and retired testnet API**:
   updated `docs/PROPOSAL.md` to point the live demo at the mainnet dashboard
   with payments marked real and cash-out directed to local testnet, updated
@@ -163,6 +211,12 @@ docs:check-env-docs` keeps it in step with the code.
 - Seller anchor sessions are revoked on logout and wallet change, expired
   sessions are swept hourly, and cash-out polling skips sellers whose session
   lapsed.
+- `POST /links/:id/submit` also relays a strict-receive path payment while
+  paying with another asset is switched on. It refuses one whose source asset
+  is not on `PATH_PAYMENTS_SOURCE_ASSETS`, that does not expire with its quote,
+  or whose `sendMax` is above twice the allowed slippage over the current
+  price, and answers `503 horizon_unavailable` when it cannot get that price.
+  With the switch off the endpoint behaves as before.
 
 ### Fixed
 

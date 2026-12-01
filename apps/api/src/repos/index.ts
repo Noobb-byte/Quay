@@ -44,9 +44,8 @@ import type {
   AssetRef,
   WithdrawTransfer,
 } from "@checkout/core";
-import { InvalidCursorError } from "@checkout/core";
+import { assertRefundTransition, InvalidCursorError } from "@checkout/core";
 import type { DB } from "../db/client";
-import type { Invoice, InvoiceRepository, StoredInvoiceStatus } from "../services/invoice-service";
 import {
   links,
   linkPayments,
@@ -68,7 +67,7 @@ import {
   prefillConsents,
   sellerProfile,
   refunds,
-  invoices,
+  invoiceCounters,
 } from "../db/schema";
 import { ProfileFieldRejectedError, fromStroops, sep9Field, toStroops } from "@checkout/core";
 import { newId } from "../services/ids";
@@ -305,10 +304,14 @@ export class DrizzleLinkRepository implements LinkRepository {
         txHash: payment.txHash,
         operationId: payment.operationId,
         payer: payment.payer,
+        payerMuxed: payment.payerMuxed ?? null,
         amount: payment.amount,
         assetCode: payment.asset.code,
         assetIssuer: payment.asset.issuer,
         ledger: payment.ledger,
+        sourceAssetCode: payment.sourceAsset?.code ?? null,
+        sourceAssetIssuer: payment.sourceAsset?.issuer ?? null,
+        sourceAmount: payment.sourceAmount ?? null,
         createdAt: payment.createdAt,
       })
       .onConflictDoNothing({ target: [linkPayments.txHash, linkPayments.operationId] });
@@ -332,6 +335,35 @@ export class DrizzleLinkRepository implements LinkRepository {
     return fromStroops(total);
   }
 
+  /**
+   * Every payment recorded against one link, oldest first (issues 4.58, 4.66).
+   * Rows written before `operation_id`/`ledger` existed read back as "" and 0;
+   * rows written before the source columns existed read back as plain payments.
+   */
+  async listPaymentsForLink(linkId: string): Promise<LinkPaymentRecord[]> {
+    const rows = await this.db
+      .select()
+      .from(linkPayments)
+      .where(eq(linkPayments.linkId, linkId))
+      .orderBy(asc(linkPayments.createdAt), asc(linkPayments.txHash), asc(linkPayments.operationId));
+    return rows.map((r) => ({
+      linkId: r.linkId,
+      txHash: r.txHash,
+      // NULL only on rows written before the operation column existed.
+      operationId: r.operationId ?? "",
+      payer: r.payer,
+      payerMuxed: r.payerMuxed ?? null,
+      amount: r.amount,
+      asset: { code: r.assetCode, issuer: r.assetIssuer ?? null },
+      ledger: r.ledger ?? 0,
+      createdAt: r.createdAt,
+      sourceAsset: r.sourceAssetCode
+        ? { code: r.sourceAssetCode, issuer: r.sourceAssetIssuer ?? null }
+        : null,
+      sourceAmount: r.sourceAmount ?? null,
+    }));
+  }
+
   /** Every payment recorded against any of the seller's links, newest first (privacy export). */
   async listPaymentsBySeller(sellerId: string, limit = 10_001): Promise<SellerPaymentRow[]> {
     const rows = await this.db
@@ -353,27 +385,6 @@ export class DrizzleLinkRepository implements LinkRepository {
     return rows.map((r) => ({ ...r, ledger: r.ledger ?? null }));
   }
 
-  /**
-   * Every payment recorded against one link, oldest first (issue 4.58). Rows
-   * written before `operation_id`/`ledger` existed read back as "" and 0.
-   */
-  async listPaymentsForLink(linkId: string): Promise<LinkPaymentRecord[]> {
-    const rows = await this.db
-      .select()
-      .from(linkPayments)
-      .where(eq(linkPayments.linkId, linkId))
-      .orderBy(asc(linkPayments.createdAt), asc(linkPayments.txHash), asc(linkPayments.operationId));
-    return rows.map((r) => ({
-      linkId: r.linkId,
-      txHash: r.txHash,
-      operationId: r.operationId ?? "",
-      payer: r.payer,
-      amount: r.amount,
-      asset: { code: r.assetCode, issuer: r.assetIssuer ?? null },
-      ledger: r.ledger ?? 0,
-      createdAt: r.createdAt,
-    }));
-  }
 }
 
 function rowToRefund(row: typeof refunds.$inferSelect): Refund {
@@ -390,12 +401,22 @@ function rowToRefund(row: typeof refunds.$inferSelect): Refund {
     amount: row.amount,
     asset: { code: row.assetCode, issuer: row.assetIssuer ?? null },
     status: row.status as RefundStatus,
+    unsignedTxHash: row.unsignedTxHash ?? null,
     txHash: row.txHash ?? null,
     failureReason: row.failureReason ?? null,
     createdAt: row.createdAt,
     updatedAt: row.updatedAt,
   };
 }
+
+// A stored decimal amount as a whole number of stroops, in SQLite integer
+// arithmetic. Amounts are canonical decimal strings with at most seven
+// decimals, and the largest Stellar amount is below 2^63 stroops, so this
+// is exact where a cast to REAL would not be.
+const REFUND_AMOUNT_STROOPS = sql.raw(
+  "(CAST(CASE WHEN instr(amount, '.') = 0 THEN amount ELSE substr(amount, 1, instr(amount, '.') - 1) END AS INTEGER) * 10000000" +
+    " + CAST(substr((CASE WHEN instr(amount, '.') = 0 THEN '' ELSE substr(amount, instr(amount, '.') + 1) END) || '0000000', 1, 7) AS INTEGER))",
+);
 
 /** Refunds in libSQL (issue 4.58). Lists are newest first. */
 export class DrizzleRefundRepository implements RefundRepository {
@@ -416,11 +437,43 @@ export class DrizzleRefundRepository implements RefundRepository {
       assetCode: refund.asset.code,
       assetIssuer: refund.asset.issuer,
       status: refund.status,
+      unsignedTxHash: refund.unsignedTxHash,
       txHash: refund.txHash,
       failureReason: refund.failureReason,
       createdAt: refund.createdAt,
       updatedAt: refund.updatedAt,
     });
+  }
+
+  /**
+   * One INSERT ... SELECT ... WHERE, like claimForCashOut's single UPDATE:
+   * SQLite runs a statement atomically, so the sum this reads cannot change
+   * before the row is written. "No row inserted" means the payment does not
+   * have that much left.
+   */
+  async claim(refund: Refund, paymentAmount: string): Promise<boolean> {
+    const result = await this.db.run(sql`
+      INSERT INTO refunds (
+        id, link_id, seller_id, payment_tx_hash, payment_operation_id, destination,
+        destination_muxed_id, memo, memo_type, amount, asset_code, asset_issuer,
+        status, unsigned_tx_hash, tx_hash, failure_reason, created_at, updated_at
+      )
+      SELECT
+        ${refund.id}, ${refund.linkId}, ${refund.sellerId}, ${refund.paymentTxHash},
+        ${refund.paymentOperationId}, ${refund.destination}, ${refund.destinationMuxedId},
+        ${refund.memo}, ${refund.memoType}, ${refund.amount}, ${refund.asset.code},
+        ${refund.asset.issuer}, ${refund.status}, ${refund.unsignedTxHash}, ${refund.txHash},
+        ${refund.failureReason},
+        ${refund.createdAt}, ${refund.updatedAt}
+      WHERE (
+        SELECT COALESCE(SUM(${REFUND_AMOUNT_STROOPS}), 0)
+        FROM refunds
+        WHERE payment_tx_hash = ${refund.paymentTxHash}
+          AND payment_operation_id = ${refund.paymentOperationId}
+          AND status <> 'failed'
+      ) + ${toStroops(refund.amount)} <= ${toStroops(paymentAmount)}
+    `);
+    return result.rowsAffected === 1;
   }
 
   async findById(id: string): Promise<Refund | null> {
@@ -462,6 +515,26 @@ export class DrizzleRefundRepository implements RefundRepository {
     if (patch.failureReason !== undefined) set.failureReason = patch.failureReason;
     await this.db.update(refunds).set(set).where(eq(refunds.id, id));
     return this.findById(id);
+  }
+
+  /** One UPDATE with the old status in the WHERE clause: the status check and
+   *  the write are the same statement, so a writer working from a stale read
+   *  changes nothing. */
+  async transition(
+    id: string,
+    from: RefundStatus,
+    to: RefundStatus,
+    patch: Pick<RefundPatch, "txHash" | "failureReason"> = {},
+  ): Promise<boolean> {
+    assertRefundTransition(from, to);
+    const set: Partial<typeof refunds.$inferInsert> = { status: to, updatedAt: Date.now() };
+    if (patch.txHash !== undefined) set.txHash = patch.txHash;
+    if (patch.failureReason !== undefined) set.failureReason = patch.failureReason;
+    const result = await this.db
+      .update(refunds)
+      .set(set)
+      .where(and(eq(refunds.id, id), eq(refunds.status, from)));
+    return result.rowsAffected === 1;
   }
 }
 
@@ -1821,7 +1894,7 @@ export class DrizzleOfframpTelemetryRepository implements OffRampTelemetryReposi
     const rows = await this.all();
     const groups = new Map<string, OffRampTelemetryRow[]>();
     for (const r of rows) {
-      const key = `${r.anchorDomain}\0${r.corridor}`;
+      const key = `${r.anchorDomain} ${r.corridor}`;
       const list = groups.get(key);
       if (list) list.push(r);
       else groups.set(key, [r]);
@@ -1829,7 +1902,7 @@ export class DrizzleOfframpTelemetryRepository implements OffRampTelemetryReposi
 
     const out: OffRampTelemetrySummary[] = [];
     for (const [key, list] of groups) {
-      const [anchorDomain, corridor] = key.split("\0") as [string, string];
+      const [anchorDomain, corridor] = key.split(" ") as [string, string];
       const settled = list.filter((r) => r.status === "settled");
       const failed = list.filter((r) => r.status === "failed");
       const latencies = settled
@@ -1987,83 +2060,29 @@ export class DrizzleApiKeyRepository {
   }
 }
 
-export class DrizzleInvoiceRepository implements InvoiceRepository {
+// Invoices (issue 4.67).
+export * from "./invoices";
+
+export interface InvoiceCounterRepository {
+  next(sellerId: string): Promise<number>;
+}
+
+export class DrizzleInvoiceCounterRepository implements InvoiceCounterRepository {
   constructor(private readonly db: DB) {}
 
-  async create(input: {
-    id: string;
-    sellerId: string;
-    linkId: string;
-    number: string;
-    clientName?: string | null;
-    clientEmail?: string | null;
-    total: string;
-    assetCode: string;
-    assetIssuer?: string | null;
-    status?: StoredInvoiceStatus;
-    dueAt: number;
-    overdueNotifiedAt?: number | null;
-  }): Promise<Invoice> {
-    const now = Date.now();
-    const row = {
-      id: input.id,
-      sellerId: input.sellerId,
-      linkId: input.linkId,
-      number: input.number,
-      clientName: input.clientName ?? null,
-      clientEmail: input.clientEmail ?? null,
-      total: input.total,
-      assetCode: input.assetCode,
-      assetIssuer: input.assetIssuer ?? null,
-      status: input.status ?? "open",
-      dueAt: input.dueAt,
-      overdueNotifiedAt: input.overdueNotifiedAt ?? null,
-      createdAt: now,
-      updatedAt: now,
-    };
-    await this.db.insert(invoices).values(row);
-    return row;
-  }
-
-  async findById(id: string): Promise<Invoice | null> {
-    const rows = await this.db.select().from(invoices).where(eq(invoices.id, id)).limit(1);
-    return rows[0] ? (rows[0] as unknown as Invoice) : null;
-  }
-
-  async listCandidatesForOverdue(now: number): Promise<Invoice[]> {
-    const rows = await this.db
-      .select()
-      .from(invoices)
-      .where(
-        and(
-          eq(invoices.status, "open"),
-          lt(invoices.dueAt, now),
-          isNull(invoices.overdueNotifiedAt),
-        ),
-      );
-    return rows as unknown as Invoice[];
-  }
-
-  async claimForOverdue(id: string, now: number): Promise<boolean> {
-    const updated = await this.db
-      .update(invoices)
-      .set({
-        overdueNotifiedAt: now,
-        updatedAt: now,
+  async next(sellerId: string): Promise<number> {
+    const [row] = await this.db
+      .insert(invoiceCounters)
+      .values({ sellerId, lastNumber: 1 })
+      .onConflictDoUpdate({
+        target: invoiceCounters.sellerId,
+        set: { lastNumber: sql`${invoiceCounters.lastNumber} + 1` },
       })
-      .where(and(eq(invoices.id, id), isNull(invoices.overdueNotifiedAt)))
-      .returning({ id: invoices.id });
-    return updated.length > 0;
-  }
-
-  async releaseOverdueClaim(id: string): Promise<void> {
-    await this.db
-      .update(invoices)
-      .set({
-        overdueNotifiedAt: null,
-        updatedAt: Date.now(),
-      })
-      .where(eq(invoices.id, id));
+      .returning({ lastNumber: invoiceCounters.lastNumber });
+    if (!row) {
+      throw new Error(`Failed to allocate invoice number for seller ${sellerId}`);
+    }
+    return row.lastNumber;
   }
 }
 

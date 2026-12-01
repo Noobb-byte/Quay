@@ -8,8 +8,10 @@
  * • Verification uses `crypto.timingSafeEqual` so the comparison is always
  *   constant-time regardless of whether the hash matches.
  * • `offramp:initiate` is not included in the default scope set because it
- *   moves money; the caller must opt-in explicitly. `api-keys:manage` is also
- *   opt-in so a key can't mint further keys unless explicitly allowed.
+ *   moves money; the caller must opt-in explicitly. `refunds:initiate` is the
+ *   same kind of opt-in (a refund pays the buyer from the seller's wallet).
+ *   `api-keys:manage` is also opt-in so a key can't mint further keys unless
+ *   explicitly allowed.
  */
 
 import { randomBytes, scrypt as _scrypt, timingSafeEqual } from "node:crypto";
@@ -39,15 +41,30 @@ export const ALL_SCOPES = [
   "webhooks:manage",
   "api-keys:manage",
   "offramp:initiate",
+  // Preparing and submitting a refund (issues 4.59, 4.60) and its preflight
+  // (4.63). It moves money
+  // out of the seller's wallet, so it is not in DEFAULT_SCOPES: sessions are
+  // granted every scope, an API key must opt in.
+  "refunds:initiate",
+  // Invoices (issue 4.67). Reading and writing them moves no money, so both are defaults.
+  "invoices:read",
+  "invoices:write",
 ] as const;
 
 export type ApiKeyScope = (typeof ALL_SCOPES)[number];
 
 /**
  * Default scopes when the caller does not specify any. offramp:initiate
- * (moves money) and api-keys:manage (mints more keys) are both opt-in.
+ * and refunds:initiate (both move money) and api-keys:manage (mints more
+ * keys) are opt-in.
  */
-export const DEFAULT_SCOPES: ApiKeyScope[] = ["links:read", "links:write", "webhooks:manage"];
+export const DEFAULT_SCOPES: ApiKeyScope[] = [
+  "links:read",
+  "links:write",
+  "webhooks:manage",
+  "invoices:read",
+  "invoices:write",
+];
 
 export function isValidScope(s: string): s is ApiKeyScope {
   return (ALL_SCOPES as readonly string[]).includes(s);
