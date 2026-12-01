@@ -46,7 +46,7 @@ that"; 404 means "nothing here that is yours."
 API keys carry granular permission scopes (`ALL_SCOPES`). Session tokens from `POST /auth`
 represent the logged-in seller and implicitly hold all scopes.
 When minting an API key via `POST /api-keys`, omitting `scopes` assigns `DEFAULT_SCOPES`
-(`links:read`, `links:write`, `webhooks:manage`).
+(`links:read`, `links:write`, `webhooks:manage`, `invoices:read`, `invoices:write`).
 Sensitive capabilities (`offramp:initiate`, `refunds:initiate`, `api-keys:manage`) are opt-in and must be explicitly requested.
 Privilege escalation is prevented: an API key can only mint keys whose scopes are a subset of its own.
 
@@ -54,8 +54,8 @@ Privilege escalation is prevented: an API key can only mint keys whose scopes ar
 | --- | --- | --- | --- |
 | `links:read` | Read payment links, details, quotes, and export CSVs | `GET /links/export/csv`<br>`GET /links/:id/detail`<br>`GET /links/:id/offramp-preview`<br>`GET /links/:id/offramp-requirements`<br>`GET /links/:id/cash-out/quote` | Yes |
 | `links:write` | Mutate and cancel payment links | `POST /links/:id/cancel` | Yes |
-| `invoices:read` | *(Planned, behind `INVOICES_ENABLED`)* Read invoices, list with status filters, view details, and download invoice PDFs | `GET /invoices`<br>`GET /invoices/:id`<br>`GET /invoices/:id/pdf` | Planned (not yet on `dev`) |
-| `invoices:write` | *(Planned, behind `INVOICES_ENABLED`)* Create drafts, update drafts, delete drafts, issue invoices, and void invoices | `POST /invoices`<br>`PATCH /invoices/:id`<br>`DELETE /invoices/:id`<br>`POST /invoices/:id/issue`<br>`POST /invoices/:id/void` | Planned (not yet on `dev`) |
+| `invoices:read` | Read invoices: list with status filters and view details. Every `/invoices` route answers 501 unless `INVOICES_ENABLED` is on. Downloading the invoice PDF is *(planned)* | `GET /invoices`<br>`GET /invoices/:id`<br>`GET /invoices/:id/pdf` *(planned)* | Yes |
+| `invoices:write` | Create drafts, update drafts, delete drafts, issue invoices, and void invoices (behind `INVOICES_ENABLED`) | `POST /invoices`<br>`PATCH /invoices/:id`<br>`DELETE /invoices/:id`<br>`POST /invoices/:id/issue`<br>`POST /invoices/:id/void` | Yes |
 | `webhooks:manage` | Register, list, delete and rotate webhooks, and read or replay deliveries | every `/webhooks` route: `POST /webhooks`<br>`GET /webhooks`<br>`DELETE /webhooks/:id`<br>`POST /webhooks/:id/rotate-secret`<br>`GET /webhooks/:id/deliveries`<br>`POST /webhooks/deliveries/:id/replay` | Yes |
 | `api-keys:manage` | Create, list, and revoke API keys | `POST /api-keys`<br>`GET /api-keys`<br>`DELETE /api-keys/:id` | No (opt-in) |
 | `offramp:initiate` | Initiate off-ramp cash-out, submit transfers, manage KYC, and anchor sessions | `POST /links/:id/cash-out`<br>`GET /links/:id/cash-out/transfer`<br>`POST /links/:id/cash-out/transfer-sent`<br>every `/seller/kyc` route (`GET`/`PUT /seller/kyc`, `PUT /seller/kyc/files`, `/seller/kyc/disclosures`, `/seller/kyc/consent`, `/seller/kyc/prefill-consent`; the consent, prefill-consent, disclosure and file routes are additionally session-only)<br>`GET /seller/anchor-auth`<br>`POST /seller/anchor-auth/challenge`<br>`POST /seller/anchor-auth`<br>`DELETE /seller/anchor-auth` | No (opt-in) |
@@ -1103,7 +1103,7 @@ have expired.
 
 ## Invoices
 
-> **Planned (behind `INVOICES_ENABLED`, not yet on `dev`):** The `/invoices` routes, `invoices:read` / `invoices:write` scopes, and `INVOICES_ENABLED` flag documented below are planned and not yet merged to `dev` or live. When implemented, they will ship behind `INVOICES_ENABLED`. Shapes, status codes and error names may change before then.
+> **Behind `INVOICES_ENABLED`:** the `/invoices` routes below are on `dev` and answer 501 `invoices_disabled` unless the flag is on (it is off by default on a public network and on by default on testnet and local development). Downloading an invoice as a PDF (`GET /invoices/:id/pdf`) is still *(planned)*.
 
 Invoices allow merchants to bill clients with itemized line items, due dates, and
 sequential invoice numbers (`INV-0001`, `INV-0002`). When an invoice is issued,
@@ -1113,7 +1113,7 @@ reuse the existing payment infrastructure.
 
 ### Feature flag
 
-Invoices are gated by `INVOICES_ENABLED` (API) and `NEXT_PUBLIC_INVOICES_ENABLED` (web).
+Invoices are gated by `INVOICES_ENABLED` (API) and `NEXT_PUBLIC_INVOICES_ENABLED` (web); see `.env.example`.
 While the flag is disabled, every `/invoices` route answers **501 `invoices_disabled`**:
 ```json
 {
@@ -1148,14 +1148,17 @@ Invoices record client details:
 - `clientName` — stored in plaintext; rendered in invoice PDFs and displayed on the public
   invoice page (`GET /invoices/:id/public`) to anyone holding the invoice URL.
 - `clientEmail` and `clientAddress` — encrypted at rest using AES-256-GCM (`WEBHOOK_SECRET_ENCRYPTION_KEY`).
-  They are **never** returned on the public invoice endpoint. Client address is rendered only in
-  authorized PDF downloads (`GET /invoices/:id/pdf`).
+  They are **never** returned on the public invoice endpoint. The seller's own routes decrypt them
+  (create, edit, issue, void, read and list responses), and each such response is recorded in the
+  PII access log as `invoice.client.write` or `invoice.client.read` (field names only, never
+  values). A response stored for `Idempotency-Key` replay is encrypted too. The client address is
+  also printed in authorized PDF downloads (`GET /invoices/:id/pdf`, *planned*).
 - Invoices are accounting records and are retained indefinitely; erasing a seller profile
   (`DELETE /seller/profile`) does **not** erase invoice records or client data. See [`PRIVACY.md`](PRIVACY.md).
 
 ---
 
-## `POST /invoices` *(planned)*
+## `POST /invoices`
 
 **Requires auth** and the `invoices:write` scope. Creates a new invoice in `draft` status.
 Does not allocate an invoice number or create a payment link.
@@ -1243,13 +1246,14 @@ Honours [`Idempotency-Key`](#idempotency). Uses strict rate limiting.
 
 ---
 
-## `PATCH /invoices/:id` *(planned)*
+## `PATCH /invoices/:id`
 
 **Requires auth** and the `invoices:write` scope. Updates a `draft` invoice.
 Issued (`open`, `paid`, `overdue`) or `void` invoices cannot be modified.
 
 **Request**
-Same fields as `POST /invoices`, all optional.
+Same fields as `POST /invoices`, all optional. Sending `lineItems` replaces them all and recomputes
+the total. `clientEmail`, `clientAddress` and `notes` can be set to `null` to clear them.
 
 **200** — returns the updated invoice object.
 
@@ -1264,17 +1268,12 @@ Same fields as `POST /invoices`, all optional.
 
 ---
 
-## `DELETE /invoices/:id` *(planned)*
+## `DELETE /invoices/:id`
 
 **Requires auth** and the `invoices:write` scope. Deletes a `draft` invoice.
 Issued invoices cannot be deleted; use `POST /invoices/:id/void` instead.
 
-**200**
-```json
-{
-  "ok": true
-}
-```
+**204** — no body.
 
 | Status | `error` | When | What the client should do |
 | --- | --- | --- | --- |
@@ -1286,13 +1285,16 @@ Issued invoices cannot be deleted; use `POST /invoices/:id/void` instead.
 
 ---
 
-## `POST /invoices/:id/issue` *(planned)*
+## `POST /invoices/:id/issue`
 
 **Requires auth** and the `invoices:write` scope. Issues a `draft` invoice:
-1. Allocates the next sequential human-readable invoice number for the seller (e.g. `INV-0001`).
-2. Creates the underlying non-expiring payment link via `POST /links` with title `Invoice INV-0001` and the calculated exact total.
-3. Performs the seller wallet trustline preflight. If the seller wallet cannot receive the asset, the invoice remains a draft and returns 422.
-4. Sets `state: "open"`, `issuedAt: now`, and links `linkId`.
+1. Performs the seller wallet trustline preflight. If the seller wallet cannot receive the asset, the invoice remains a draft, no number is used, and the call returns 422.
+2. Claims the draft (so of two concurrent issues of the same draft exactly one wins, the other gets 409 `invoice_not_draft`).
+3. Allocates the next sequential invoice number for the seller (e.g. `INV-0001`) from an atomic per-seller counter. Numbers are never reused: if the link cannot be created after a number was taken, the invoice goes back to a draft and that number is skipped.
+4. Creates the underlying payment link with title `Invoice INV-0001`, the exact total (computed from the line items in integer stroops) and no expiry.
+5. Sets `state: "open"`, `issuedAt: now`, and `number` / `linkId`.
+
+Issuing is not repeatable: issuing an invoice that is already issued is a 409, never a second link.
 
 **Request**
 No request body.
@@ -1344,11 +1346,12 @@ No request body.
 
 ---
 
-## `POST /invoices/:id/void` *(planned)*
+## `POST /invoices/:id/void`
 
 **Requires auth** and the `invoices:write` scope. Voids an `open` or `overdue` invoice.
-Cancels the underlying payment link via `cancelLink` so it can no longer be paid.
-An invoice whose payment link is already paid cannot be voided.
+Cancels the underlying payment link so it can no longer be paid.
+An invoice whose payment link is already paid (or in an off-ramp state) cannot be voided.
+Voiding an invoice that is already void is a no-op and returns it again.
 
 **Request**
 No request body.
@@ -1361,43 +1364,32 @@ No request body.
 | `403` | `missing_scope` | API key lacks `invoices:write` | Use an API key with the scope |
 | `404` | `not_found` | Invoice not found, or belongs to another seller | Check the invoice id |
 | `409` | `invoice_already_paid` | Invoice has already been paid | Cannot void a settled invoice; issue a refund if needed |
-| `409` | `invoice_not_open` | Invoice is a draft or already void | Only open/overdue invoices can be voided |
+| `409` | `invoice_not_issued` | Invoice is a draft | Edit or delete the draft instead |
 | `501` | `invoices_disabled` | `INVOICES_ENABLED` is off | Do not retry |
 
 ---
 
-## `GET /invoices` *(planned)*
+## `GET /invoices`
 
 **Requires auth** and the `invoices:read` scope. Lists invoices for the authenticated seller.
 
 **Query parameters**
 - `status` — optional filter: `draft`, `open`, `paid`, `overdue`, `void`.
-- `cursor` — pagination cursor.
-- `limit` — max items to return (default 20, max 100).
+- `cursor` — the `nextCursor` of the previous page.
+- `limit` — max items to return, 1 to 200 (default 50).
+
+Newest first. The status is derived, so a `status` filter is applied while paging: a page can be
+filled from several stored pages, and `nextCursor` says where to continue (`null` when there is
+no more). A bad `status`, `cursor` or `limit` is `400 invalid_query`.
 
 ```
 GET /invoices?status=open&limit=10
 ```
 
-**200**
+**200** — each item is the same full seller view as `GET /invoices/:id`.
 ```json
 {
-  "invoices": [
-    {
-      "id": "inv_k9x2m1p04z",
-      "number": "INV-0001",
-      "linkId": "lnk_ueeh4nl1m1",
-      "clientName": "Acme Corp",
-      "total": "2000.00",
-      "assetCode": "USDC",
-      "state": "open",
-      "status": "open",
-      "issuedAt": 1792939000000,
-      "dueAt": 1793544000000,
-      "createdAt": 1792938957657,
-      "updatedAt": 1792939000000
-    }
-  ],
+  "invoices": [ { "id": "inv_k9x2m1p04z", "number": "INV-0001", "status": "open", "...": "..." } ],
   "nextCursor": null
 }
 ```
@@ -1410,7 +1402,7 @@ GET /invoices?status=open&limit=10
 
 ---
 
-## `GET /invoices/:id` *(planned)*
+## `GET /invoices/:id`
 
 **Requires auth** and the `invoices:read` scope. Returns the full seller view of the invoice,
 including decrypted client email and address.
@@ -1426,7 +1418,7 @@ including decrypted client email and address.
 
 ---
 
-## `GET /invoices/:id/public` *(planned)*
+## `GET /invoices/:id/public`
 
 **Public — no auth.** The buyer-facing view of an issued invoice.
 Returns a safe whitelist of fields needed to review and pay the invoice.
@@ -1438,9 +1430,8 @@ Returns `404` for draft invoices (drafts are seller-private).
 **200**
 ```json
 {
-  "id": "inv_k9x2m1p04z",
   "number": "INV-0001",
-  "sellerDisplayName": "Creative Studio",
+  "sellerName": "Creative Studio",
   "clientName": "Acme Corp",
   "lineItems": [
     {
@@ -1459,10 +1450,12 @@ Returns `404` for draft invoices (drafts are seller-private).
   "issuedAt": 1792939000000,
   "dueAt": 1793544000000,
   "status": "open",
-  "linkId": "lnk_ueeh4nl1m1",
-  "notes": "Net 30 payment terms."
+  "linkId": "lnk_ueeh4nl1m1"
 }
 ```
+
+Exactly these fields, nothing else: no id, seller id, client email, client address or notes.
+`linkId` is the payment link to pay at `/pay/:linkId`. Rate-limited per client address.
 
 | Status | `error` | When | What the client should do |
 | --- | --- | --- | --- |
@@ -2536,7 +2529,7 @@ searchable prefix).
 ```
 - `name` — required, string (1–120 characters).
 - `env` — optional, `"live"` (default) or `"test"`. Cosmetic prefix tag (`ak_live_...` vs `ak_test_...`).
-- `scopes` — optional, comma-separated list of scopes. Defaults to `links:read,links:write,webhooks:manage`. Sensitive scopes (`offramp:initiate` and `api-keys:manage`) must be requested explicitly. When creating a key using an existing API key, requested scopes must be a subset of the calling key's scopes.
+- `scopes` — optional, comma-separated list of scopes. Defaults to `links:read,links:write,webhooks:manage,invoices:read,invoices:write`. Sensitive scopes (`offramp:initiate` and `api-keys:manage`) must be requested explicitly. When creating a key using an existing API key, requested scopes must be a subset of the calling key's scopes.
 
 **201**
 ```json
@@ -2587,7 +2580,7 @@ Authorization: Bearer <token>
     }
   ],
   "availableScopes": ["links:read", "links:write", "webhooks:manage", "api-keys:manage", "offramp:initiate"],
-  "defaultScopes": ["links:read", "links:write", "webhooks:manage"]
+  "defaultScopes": ["links:read", "links:write", "webhooks:manage", "invoices:read", "invoices:write"]
 }
 ```
 

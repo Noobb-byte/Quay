@@ -64,8 +64,11 @@ import {
   DrizzlePrefillConsentRepository,
   DrizzleSellerProfileRepository,
   DrizzleRefundRepository,
+  DrizzleInvoiceCounterRepository,
 } from "../repos/index";
 import { LinkService } from "./link-service";
+import { InvoiceService } from "./invoice-service";
+import { DrizzleInvoiceRepository } from "../repos/invoices";
 import { AnchorHealth, AnchorHealthRegistry } from "./anchor-health";
 import {
   WatcherLoop,
@@ -127,6 +130,8 @@ export interface Container {
   telemetry: OffRampTelemetryRepository;
   /** Refunds against a link's payments (issue 4.58). */
   refunds: RefundRepository;
+  /** Invoices (issue 4.67). Optional so a hand-built container in a test can leave it out. */
+  invoices?: InvoiceService;
   config: { network: string; horizonUrl: string; sellerWallet: string | null; kycStatusCacheMs?: number };
   horizonStatus(): HorizonStatus;
   /** Optional SSRF guard override for webhook URLs. Tests inject a permissive
@@ -393,6 +398,17 @@ export async function createContainer(): Promise<Container> {
     console.log(`[offramp] backfilled ${backfilled} link(s) stuck with lost job state -> offramp_failed`);
   }
 
+  // Invoices (issue 4.67).
+  const invoicesRepo = new DrizzleInvoiceRepository(db);
+  const invoiceService = new InvoiceService({
+    invoices: invoicesRepo,
+    links: linksRepo,
+    sellers: sellersRepo,
+    linkService: service,
+    // One atomic statement per number (issue 4.68): two concurrent issues cannot get the same one.
+    numbers: new DrizzleInvoiceCounterRepository(db),
+  });
+
   const loop = new WatcherLoop({
     watcher,
     links: linksRepo,
@@ -467,6 +483,7 @@ export async function createContainer(): Promise<Container> {
       : null,
     telemetry: telemetryRepo,
     refunds: refundsRepo,
+    invoices: invoiceService,
     config: { network: stellar.network, horizonUrl: stellar.horizonUrl, sellerWallet, kycStatusCacheMs: env.kycStatusCacheMs },
     horizonStatus: () => pollingWatcher.getStatus(),
     metricsToken,

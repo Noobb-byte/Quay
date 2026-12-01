@@ -2060,6 +2060,9 @@ export class DrizzleApiKeyRepository {
   }
 }
 
+// Invoices (issue 4.67).
+export * from "./invoices";
+
 export interface InvoiceCounterRepository {
   next(sellerId: string): Promise<number>;
 }

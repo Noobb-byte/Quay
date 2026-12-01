@@ -242,7 +242,7 @@ describe("mainnet guardrails in env.ts", () => {
     });
 
     it("requireInvoices answers 501 invoices_disabled when off and calls next() when on", async () => {
-      const { requireInvoices, INVOICES_DISABLED_BODY } = await import("../src/routes/invoices");
+      const { requireInvoices, INVOICES_DISABLED_BODY } = await import("../src/middleware/require-invoices");
       const disabledMw = requireInvoices({ invoicesEnabled: false });
       const jsonMock = vi.fn((body, status) => ({ body, status }));
       const nextMock = vi.fn();

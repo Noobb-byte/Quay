@@ -46,6 +46,9 @@ export const ALL_SCOPES = [
   // out of the seller's wallet, so it is not in DEFAULT_SCOPES: sessions are
   // granted every scope, an API key must opt in.
   "refunds:initiate",
+  // Invoices (issue 4.67). Reading and writing them moves no money, so both are defaults.
+  "invoices:read",
+  "invoices:write",
 ] as const;
 
 export type ApiKeyScope = (typeof ALL_SCOPES)[number];
@@ -55,7 +58,13 @@ export type ApiKeyScope = (typeof ALL_SCOPES)[number];
  * and refunds:initiate (both move money) and api-keys:manage (mints more
  * keys) are opt-in.
  */
-export const DEFAULT_SCOPES: ApiKeyScope[] = ["links:read", "links:write", "webhooks:manage"];
+export const DEFAULT_SCOPES: ApiKeyScope[] = [
+  "links:read",
+  "links:write",
+  "webhooks:manage",
+  "invoices:read",
+  "invoices:write",
+];
 
 export function isValidScope(s: string): s is ApiKeyScope {
   return (ALL_SCOPES as readonly string[]).includes(s);
